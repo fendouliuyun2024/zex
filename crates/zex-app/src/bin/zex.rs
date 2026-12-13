@@ -4387,6 +4387,24 @@ fn copy_context_menu(
     }
 }
 
+/// 工作台网格的间距（px）。
+const DASHBOARD_GAP: f32 = 16.0;
+
+/// 把卡片声明的高度折成整数行 —— 卡片高度统一成 `行数 × row_height`。
+///
+/// 早先每张卡按自己声明的像素高画（150 / 170 / 200 混着来），而网格一行
+/// 只有一个行高：矮卡底下留一大片空白，高卡又把整行顶上去，整体看着就是
+/// 没排过版。折成整数行之后每张卡都落在同一条基准线上。
+fn rows_for(height: u32, row_h: f32) -> u16 {
+    let h = height as f32;
+    (((h + DASHBOARD_GAP) / (row_h + DASHBOARD_GAP)).ceil() as u16).max(1)
+}
+
+/// 一行格子实际占的像素高。
+fn card_height(rows: u16, row_h: f32) -> f32 {
+    f32::from(rows) * row_h + f32::from(rows.saturating_sub(1)) * DASHBOARD_GAP
+}
+
 /// 图片纹理缓存最多留几张。
 ///
 /// 屏幕高度就那么点，缩略图 120px 高，一屏最多看十来张；留 24 张
@@ -6814,6 +6832,23 @@ impl ChatView {
         }
     }
 
+    /// 把内置卡片包成「能在自己格子里滚」的一格。
+    ///
+    /// 网格高度是按整数行锁死的，任务一多就会顶出格子 ——
+    /// 不给滚动就是内容被切掉、还滚不动。
+    fn scroll_in_cell(id: &'static str, el: AnyElement) -> AnyElement {
+        div()
+            // 滚动要有 id 才能记住位置：gpui 的 overflow 方法挂在
+            // `Stateful<Div>` 上，不带 id 的元素根本没有这些方法
+            .id(id)
+            .w_full()
+            .h_full()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(el)
+            .into_any_element()
+    }
+
     fn render_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use zex_store::tasks::TaskStatus;
 
@@ -6903,19 +6938,27 @@ impl ChatView {
                     // 打开工作台的第一件事通常是派活，而不是先翻旧任务
                     Some(self.render_composer(window, cx))
                 }
-                "failed" if !failed.is_empty() => {
-                    Some(self.render_task_section("需要处理", failed.clone(), cx))
-                }
-                "running" if !running.is_empty() => {
-                    Some(self.render_task_section("正在执行", running.clone(), cx))
-                }
+                "failed" if !failed.is_empty() => Some(Self::scroll_in_cell(
+                    "dash-failed-scroll",
+                    self.render_task_section("需要处理", failed.clone(), cx),
+                )),
+                "running" if !running.is_empty() => Some(Self::scroll_in_cell(
+                    "dash-running-scroll",
+                    self.render_task_section("正在执行", running.clone(), cx),
+                )),
                 "done" if !finished.is_empty() => {
                     // 默认 8 条：再多就把工作台撑得全是历史记录
                     let n = slot.limit.unwrap_or(8);
                     let shown: Vec<_> = finished.iter().take(n).copied().collect();
-                    Some(self.render_task_section("最近完成", shown, cx))
+                    Some(Self::scroll_in_cell(
+                        "dash-done-scroll",
+                        self.render_task_section("最近完成", shown, cx),
+                    ))
                 }
-                "tips" if all_empty => Some(self.render_empty_tips()),
+                "tips" if all_empty => Some(Self::scroll_in_cell(
+                    "dash-tips-scroll",
+                    self.render_empty_tips(),
+                )),
                 other if other.starts_with("ext:") || other.starts_with("app:") => {
                     let is_app = other.starts_with("app:");
                     let ext_id = other.split_once(':').map(|(_, id)| id).unwrap_or(other);
@@ -6925,17 +6968,27 @@ impl ChatView {
             };
             let Some(card) = card else { continue };
 
+            // 占几行：扩展卡片按它自己声明的高度折算，内置卡片固定一行。
+            //
+            // 高度锁死成行数的整数倍，是这个布局唯一硬性约束 —— 放开它，
+            // 每张卡又按各自内容长高，网格立刻回到"高矮不齐 + 底部留白"。
+            // 内容装不下由卡片自己内部滚动解决（见 render_ext_card）。
+            let rows = match slot.id.as_str() {
+                id if id.starts_with("ext:") || id.starts_with("app:") => {
+                    let is_app = id.starts_with("app:");
+                    let ext_id = id.split_once(':').map(|(_, v)| v).unwrap_or(id);
+                    rows_for(self.ext_card_height(ext_id, is_app), row_h)
+                }
+                _ => 1,
+            };
+
             grid = grid.child(
                 div()
                     .col_span(slot.columns() as u16)
-                    // `min_h` 而不是 `h`：内容比行高短时按行高对齐，
-                    // 比行高长时让它自己长高，而不是把下半截剪掉。
-                    //
-                    // 网格是 CSS Grid，同一行的行高由最高的一张决定，
-                    // 所以撑高的只会是它自己所在那一行 —— 任务列表
-                    // 独占整行，不会连累旁边的概览卡片。
-                    .min_h(px(row_h))
+                    .row_span(rows)
+                    .h(px(card_height(rows, row_h)))
                     .w_full()
+                    .overflow_hidden()
                     .child(card),
             );
         }
@@ -7072,7 +7125,25 @@ impl ChatView {
     }
 
     /// 一张扩展卡片：标题栏 + 定高内容区。
-    fn render_ext_card(&self, ext_id: &str, is_app: bool) -> AnyElement {
+    /// 扩展卡片声明的像素高（没声明就用默认值）。
+    ///
+    /// 这只是作者的"希望值"，真正画多高由网格折成整数行决定 ——
+    /// 见 [`rows_for`]。
+    fn ext_card_height(&self, ext_id: &str, is_app: bool) -> u32 {
+        let fallback = if is_app {
+            APP_PANEL_HEIGHT
+        } else {
+            zex_extension::catalog::DEFAULT_CARD_HEIGHT
+        };
+        self.extensions
+            .iter()
+            .find(|e| e.id == ext_id)
+            .and_then(|e| e.card.as_ref())
+            .and_then(|d| d.height)
+            .unwrap_or(fallback)
+    }
+
+    fn render_ext_card(&self, ext_id: &str, _is_app: bool) -> AnyElement {
         let decl = self
             .extensions
             .iter()
@@ -7089,13 +7160,6 @@ impl ChatView {
                     .map(|e| e.name.clone())
             })
             .unwrap_or_else(|| ext_id.to_string());
-        // 应用可以自己声明高度（`dashboard.json` 的 height），没声明就用默认的一整屏
-        let fallback = if is_app {
-            APP_PANEL_HEIGHT
-        } else {
-            zex_extension::catalog::DEFAULT_CARD_HEIGHT
-        };
-        let height = decl.as_ref().and_then(|d| d.height).unwrap_or(fallback);
         // 没有声明（老卡片）时照旧显示标题栏
         let show_header = decl.as_ref().map(|d| d.header).unwrap_or(true);
 
@@ -7164,24 +7228,22 @@ impl ChatView {
                     .child(title),
             );
         }
-        // 卡片按声明高度画（省地方）；应用用 `min_h` 撑开并可以滚动 ——
-        // 它的界面高度是脚本定的，硬裁只会切掉按钮，长界面也还有得滚
-        let area: AnyElement = if is_app {
-            div()
-                .id(format!("dash-app-{ext_id}"))
-                .w_full()
-                .min_h(px(height as f32))
-                .overflow_y_scroll()
-                .child(body)
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .h(px(height as f32))
-                .child(body)
-                .into_any_element()
-        };
-        card.child(area).into_any_element()
+        // 高度由外层网格按整数行给定，这里只管撑满；装不下就在卡片内部滚。
+        //
+        // 早先按 `dashboard.json` 里的声明高度硬画，卡片之间高矮不齐，
+        // 这是工作台看着凌乱的主因之一。现在高度由网格统一，内容多了
+        // 滚动 —— 硬裁会把按钮切掉，应用（is_app）尤其不能裁。
+        card.h_full()
+            .child(
+                div()
+                    .id(format!("dash-card-{ext_id}"))
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .into_any_element()
     }
 
     /// 空工作台的引导块。
@@ -16387,6 +16449,47 @@ mod subagent_routing {
     fn self_parented_subagent_does_not_mirror() {
         assert!(!mirrors_into_active("main", "main", "main"));
         assert!(!mirrors_into_active("x", "main", "x"));
+    }
+}
+
+#[cfg(test)]
+mod dashboard_rows {
+    use super::{DASHBOARD_GAP, card_height, rows_for};
+
+    /// 声明高度折成整数行：不足一行算一行，超出的向上取整。
+    ///
+    /// 这是工作台整齐的唯一保障 —— 卡片要是按各自声明的像素高画，
+    /// 同一行立刻高矮不齐（150 的挨着 380 的，矮的底下空一大片）。
+    #[test]
+    fn folds_to_whole_rows() {
+        let row_h = 200.0;
+        assert_eq!(rows_for(150, row_h), 1, "150 高只占一行");
+        assert_eq!(rows_for(200, row_h), 1, "正好一行");
+        assert_eq!(rows_for(200, row_h), 1, "正好装满一行还是 1 行");
+        assert_eq!(rows_for(201, row_h), 2, "超出一点就要第二行");
+        assert_eq!(rows_for(380, row_h), 2, "380 要两行才装得下");
+        assert_eq!(rows_for(400, row_h), 2);
+        assert_eq!(rows_for(0, row_h), 1, "没声明也得占一行");
+    }
+
+    /// 行数换算成像素时要把行间距算进去，否则跨行卡片会和邻行错开半个 gap。
+    #[test]
+    fn height_includes_gaps() {
+        let row_h = 200.0;
+        assert_eq!(card_height(1, row_h), 200.0);
+        assert_eq!(card_height(2, row_h), 2.0 * row_h + DASHBOARD_GAP);
+        assert_eq!(card_height(3, row_h), 3.0 * row_h + 2.0 * DASHBOARD_GAP);
+    }
+
+    /// 跨行卡片的实际高度应该正好等于它跨越的那几行加起来。
+    ///
+    /// 差一个 gap 的后果是这张卡比相邻行高出一截，网格又开始歪。
+    #[test]
+    fn two_rows_match_two_single_rows() {
+        let row_h = 200.0;
+        let one = card_height(1, row_h);
+        let two = card_height(2, row_h);
+        assert_eq!(two, one * 2.0 + DASHBOARD_GAP);
     }
 }
 
