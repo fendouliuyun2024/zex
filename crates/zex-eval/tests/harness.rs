@@ -229,3 +229,43 @@ async fn oversized_tool_result_is_shrunk() {
     let outcome = zex_eval::run(&case).await;
     outcome.verify(&case).expect("用例失败");
 }
+
+/// 一次回应里给多个**只读**工具：它们并行跑，结果仍按调用顺序回填。
+///
+/// 顺序不能乱 —— 乱了下一轮的 tool 消息和 tool_calls 数组就对不上。
+#[tokio::test]
+async fn parallel_readonly_tools_keep_order() {
+    let case = Case {
+        name: "只读工具并行执行",
+        prompt: "读两个文件".into(),
+        window: None,
+        replies: vec![
+            Reply::tool("fs_write", json!({"path": "one.txt", "content": "1"})),
+            Reply::tool("fs_write", json!({"path": "two.txt", "content": "2"})),
+            Reply::Tools(vec![
+                ("fs_read".into(), json!({"path": "one.txt"})),
+                ("fs_read".into(), json!({"path": "two.txt"})),
+            ]),
+            Reply::Text("读完了".into()),
+        ],
+        check: |o| {
+            // 两个只读都成功
+            let reads: Vec<_> = o
+                .tool_calls
+                .iter()
+                .filter(|c| c.name == "fs_read")
+                .collect();
+            assert_eq!(reads.len(), 2, "该有两次 fs_read");
+            assert!(reads.iter().all(|c| c.ok), "两次读都该成功");
+            // 最后一条请求里，tool 结果按调用顺序排（一个读 1、一个读 2）
+            let last = o.requests.last().expect("有请求");
+            let s = serde_json::to_string(last).unwrap();
+            let p1 = s.find("one.txt").unwrap_or(usize::MAX);
+            let p2 = s.find("two.txt").unwrap_or(usize::MAX);
+            assert!(p1 < p2, "结果顺序该和调用顺序一致");
+            Ok(())
+        },
+    };
+    let outcome = zex_eval::run(&case).await;
+    outcome.verify(&case).expect("用例失败");
+}

@@ -915,57 +915,54 @@ impl Agent {
                 break;
             }
 
-            // 串行执行：审批必须逐个过，并行会让审批顺序混乱。
+            // 执行工具调用。
+            //
+            // 连续的**只读**工具一起发出去：它们不经过审批、互相没有依赖，
+            // 「读五个文件」能省下四趟串行往返。
+            //
+            // 有副作用的一律串行 —— 审批必须逐个过，而且它们之间可能有
+            // 依赖（先写再读）。所以同一批里只放只读，不改变可观察的
+            // 执行顺序。
             let mut executed = 0usize;
-            for call in &tool_calls {
+            while executed < tool_calls.len() {
                 // 中断后剩下的工具不再执行 —— 用户按停止就是不想让它继续动
                 if self.cancelled.load(Ordering::SeqCst) {
                     end_reason = EndReason::Cancelled;
                     break;
                 }
+
+                // 这一段连续的只读工具
+                let mut batch_end = executed;
+                while batch_end < tool_calls.len()
+                    && self.risk_of(
+                        &tool_calls[batch_end].name,
+                        &tool_calls[batch_end].arguments,
+                    ) == Risk::ReadOnly
+                {
+                    batch_end += 1;
+                }
+
+                let batch = &tool_calls[executed..batch_end];
+                if batch.len() > 1 {
+                    let futs = batch
+                        .iter()
+                        .map(|call| self.run_one_tool(call, Risk::ReadOnly, &turn, events));
+                    let outs = futures::future::join_all(futs).await;
+                    for (call, out) in batch.iter().zip(outs) {
+                        // 结果按调用顺序写回历史 —— 乱序会让下一轮的
+                        // tool 消息和 tool_calls 数组对不上
+                        let tool_msg = tool_message(call, out);
+                        self.record(&tool_msg)?;
+                        self.history.push(tool_msg);
+                    }
+                    executed = batch_end;
+                    continue;
+                }
+
+                let call = &tool_calls[executed];
                 let risk = self.risk_of(&call.name, &call.arguments);
-
-                self.emit(
-                    CoreEvent::ToolCallBegin {
-                        session: self.session.clone(),
-                        turn: turn.clone(),
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                        risk,
-                    },
-                    events,
-                );
-
-                let ctx = AgentCtx::new(self.cfg.cwd.clone(), self.session.clone())
-                    .with_board(self.board_session().clone())
-                    .with_cancel(self.cancelled.clone());
-                let out = self.dispatch_gated(&ctx, call, risk, &turn, events).await;
-                let image = out
-                    .meta
-                    .as_ref()
-                    .and_then(zex_core::tool::image_source_of)
-                    .map(str::to_string);
-
-                self.emit(
-                    CoreEvent::ToolCallEnd {
-                        session: self.session.clone(),
-                        turn: turn.clone(),
-                        call_id: call.id.clone(),
-                        ok: !out.is_error,
-                        brief: brief(&out.content),
-                        image,
-                    },
-                    events,
-                );
-
-                let tool_msg = Message::Tool {
-                    call_id: call.id.clone(),
-                    name: Some(call.name.clone()),
-                    content: out.content,
-                    is_error: out.is_error,
-                    meta: out.meta,
-                };
+                let out = self.run_one_tool(call, risk, &turn, events).await;
+                let tool_msg = tool_message(call, out);
                 self.record(&tool_msg)?;
                 self.history.push(tool_msg);
                 executed += 1;
@@ -1354,6 +1351,53 @@ impl Agent {
         self.judge_for(&spec, args)
     }
 
+    /// 执行一个工具调用：发事件 + 走策略 + 分发。
+    ///
+    /// 抽出来是为了两处复用（串行一个、并行一批），行为完全一致 ——
+    /// 事件顺序、审批、审计都在里面，调用方只管结果怎么记。
+    async fn run_one_tool(
+        &self,
+        call: &zex_core::ToolCall,
+        risk: Risk,
+        turn: &TurnId,
+        events: Option<&mpsc::Sender<CoreEvent>>,
+    ) -> Dispatched {
+        self.emit(
+            CoreEvent::ToolCallBegin {
+                session: self.session.clone(),
+                turn: turn.clone(),
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                risk,
+            },
+            events,
+        );
+
+        let ctx = AgentCtx::new(self.cfg.cwd.clone(), self.session.clone())
+            .with_board(self.board_session().clone())
+            .with_cancel(self.cancelled.clone());
+        let out = self.dispatch_gated(&ctx, call, risk, turn, events).await;
+        let image = out
+            .meta
+            .as_ref()
+            .and_then(zex_core::tool::image_source_of)
+            .map(str::to_string);
+
+        self.emit(
+            CoreEvent::ToolCallEnd {
+                session: self.session.clone(),
+                turn: turn.clone(),
+                call_id: call.id.clone(),
+                ok: !out.is_error,
+                brief: brief(&out.content),
+                image,
+            },
+            events,
+        );
+        out
+    }
+
     /// 过闸门后执行一次工具调用。
     ///
     /// 这是 `docs/SECURITY.md` §10 四步叠加的落地点。三条不变量：
@@ -1640,6 +1684,17 @@ impl From<zex_core::tool::ToolOutput> for Dispatched {
 /// 现在的 meta 都是几十字节（一个图片路径）。这道闸是防将来的：
 /// 谁要是往里塞张 base64 的图，整个会话库都会跟着膨胀。
 const MAX_META_BYTES: usize = 64 * 1024;
+
+/// 把一次工具执行结果包成历史里的 tool 消息。
+fn tool_message(call: &zex_core::ToolCall, out: Dispatched) -> Message {
+    Message::Tool {
+        call_id: call.id.clone(),
+        name: Some(call.name.clone()),
+        content: out.content,
+        is_error: out.is_error,
+        meta: out.meta,
+    }
+}
 
 fn brief(content: &str) -> String {
     let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");

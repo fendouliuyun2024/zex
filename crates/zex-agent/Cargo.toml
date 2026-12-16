@@ -16,6 +16,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 [dependencies]
 zex-core.workspace = true
 zex-llm.workspace = true
+# 并行的只读工具用 join_all 收口
+futures.workspace = true
 zex-store.workspace = true
 zex-policy.workspace = true
 tokio.workspace = true
