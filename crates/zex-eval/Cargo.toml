@@ -1,0 +1,22 @@
+[package]
+name = "zex-eval"
+description = "eval：把「任务 → 断言」变成能反复跑的用例"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zex-agent.workspace = true
+zex-core.workspace = true
+zex-llm.workspace = true
+zex-store.workspace = true
+zex-tools.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+# 每个用例一个独立临时目录（连带独立的库）
+tempfile = "3"

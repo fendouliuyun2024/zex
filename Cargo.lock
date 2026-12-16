@@ -12258,6 +12258,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zex-eval"
+version = "0.1.11"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zex-agent",
+ "zex-core",
+ "zex-llm",
+ "zex-store",
+ "zex-tools",
+]
+
+[[package]]
 name = "zex-evolve"
 version = "0.1.11"
 
