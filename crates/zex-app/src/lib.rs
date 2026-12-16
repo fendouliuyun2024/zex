@@ -20,10 +20,8 @@ pub mod ext_typings;
 pub mod log_file;
 pub mod models_dev;
 /// 自然语言 → 自动任务计划。
-pub mod planner;
 pub mod profile_tools;
 /// 自动任务的调度循环。
-pub mod scheduler;
 pub mod setup;
 /// 界面配色。所有颜色从 `Palette` 取，渲染代码不写字面量。
 pub mod theme;
@@ -825,7 +823,7 @@ pub fn spawn_core(
             rt.block_on(async move {
                 // 自动任务调度：起在这里而不是外面，是因为 `tokio::spawn`
                 // 必须在运行时上下文里。它活到命令通道关闭为止
-                scheduler::spawn(scheduler_store, scheduler_tx);
+                zex_schedule::scheduler::spawn(scheduler_store, scheduler_tx);
 
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
@@ -974,8 +972,10 @@ pub fn spawn_core(
                             let cwd = agent.config().cwd.display().to_string();
                             let ev = ev_tx.clone();
                             tokio::spawn(async move {
-                                let args =
-                                    planner::ask_raw(&http, &provider, &model, &input, &cwd).await;
+                                let args = zex_schedule::planner::ask_raw(
+                                    &http, &provider, &model, &input, &cwd,
+                                )
+                                .await;
                                 let _ = ev.send(CoreEvent::AutomationPlanned { args }).await;
                             });
                         }

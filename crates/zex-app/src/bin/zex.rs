@@ -3638,7 +3638,7 @@ impl ChatView {
             CoreEvent::AutomationPlanned { args } => {
                 self.auto_parsing = false;
                 match args {
-                    Ok(value) => match zex_app::planner::parse_args(&value) {
+                    Ok(value) => match zex_schedule::planner::parse_args(&value) {
                         Ok(plan) => self.apply_plan(plan, window, cx),
                         Err(e) => self.status = format!("解析结果不完整：{e}"),
                     },
@@ -6232,7 +6232,7 @@ impl ChatView {
     /// 从根上就不成立。
     fn apply_plan(
         &mut self,
-        plan: zex_app::planner::Plan,
+        plan: zex_schedule::planner::Plan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6296,7 +6296,7 @@ impl ChatView {
             }
         }
 
-        let Some(cmd) = zex_app::scheduler::command_for(&a) else {
+        let Some(cmd) = zex_schedule::scheduler::command_for(&a) else {
             self.status = "这个任务缺少必要信息，跑不了".into();
             cx.notify();
             return;

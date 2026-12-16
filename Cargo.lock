@@ -12251,6 +12251,7 @@ dependencies = [
  "zex-llm",
  "zex-mcp",
  "zex-policy",
+ "zex-schedule",
  "zex-skill",
  "zex-store",
  "zex-tools",
@@ -12386,6 +12387,16 @@ dependencies = [
 [[package]]
 name = "zex-schedule"
 version = "0.1.11"
+dependencies = [
+ "chrono",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "zex-core",
+ "zex-llm",
+ "zex-store",
+]
 
 [[package]]
 name = "zex-skill"

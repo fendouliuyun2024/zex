@@ -283,9 +283,8 @@ token 计算，而非字符；压缩后重新配对工具调用与结果，否�
 
 `zex-core` 位于依赖最底层。该 crate 一旦引入 tokio、rusqlite、reqwest 等依赖，即视为分层破坏。
 
-定时任务的计划计算与调度循环实现在 `zex-app` 的 `planner` 与 `scheduler` 模块中。
-`zex-schedule`、`zex-platform`、`zex-evolve`、`zex-knowledge` 四个 crate 为预留的骨架占位，
-不承担当前功能。
+定时任务的计划计算与调度循环实现在 `zex-schedule` 的 `planner` 与 `scheduler` 模块中。
+`zex-platform`、`zex-evolve`、`zex-knowledge` 三个 crate 为预留的骨架占位，不承担当前功能。
 
 ## 开发
 

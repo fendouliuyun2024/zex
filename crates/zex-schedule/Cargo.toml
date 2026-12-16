@@ -11,4 +11,14 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+zex-core.workspace = true
+zex-store.workspace = true
+# 自然语言 → 计划那一步要发一次模型请求
+zex-llm.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+# planner 的 ask_raw 直接发请求（要在内核的 tokio 运行时里跑）
+reqwest.workspace = true
 

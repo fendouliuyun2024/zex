@@ -92,7 +92,7 @@ zex/
 │   ├── zex-browser/            # CDP 客户端 + 浏览器生命周期
 │   ├── zex-knowledge/          # 切块、embedding、混合检索
 │   ├── zex-evolve/             # distill / 提案 / 验证 / 落盘
-│   ├── zex-schedule/           # cron + 事件触发 + 主动性
+│   ├── zex-schedule/           # 自然语言 → 计划(planner) + 调度循环(scheduler)
 │   └── zex-app/                # GPUI UI + 组合根（bin: zex, zex-cli）
 ```
 
@@ -104,6 +104,7 @@ zex-store  ←  zex-agent, zex-knowledge, zex-evolve, zex-policy
 zex-policy ←  zex-tools
 zex-platform ← zex-tools, zex-app
 zex-agent  ←  zex-app
+zex-schedule ← zex-app（planner + scheduler）
 ```
 
 **`zex-core` 一旦引入 tokio / rusqlite / reqwest，说明分层已经破了。**

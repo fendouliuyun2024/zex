@@ -23,6 +23,7 @@ zex-skill = { path = "crates/zex-skill" }
 zex-mcp = { path = "crates/zex-mcp" }
 zex-extension = { path = "crates/zex-extension" }
 zex-im = { path = "crates/zex-im" }
+zex-schedule = { path = "crates/zex-schedule" }
 
 # ─── 序列化 ───
 serde = { version = "1", features = ["derive"] }

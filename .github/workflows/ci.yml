@@ -113,7 +113,7 @@ jobs:
       - name: 内核不得依赖 gpui
         run: |
           set -e
-          for c in zex-agent zex-llm zex-store zex-policy zex-tools; do
+          for c in zex-agent zex-llm zex-store zex-policy zex-tools zex-schedule; do
             if grep -Eq 'gpui-kit' "crates/$c/Cargo.toml"; then
               echo "::error::$c 依赖了 gpui-kit，破坏内核/UI 分层（ADR-002）"
               exit 1
