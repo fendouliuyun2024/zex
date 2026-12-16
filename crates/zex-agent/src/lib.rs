@@ -752,10 +752,6 @@ impl Agent {
         self.run_turn_with_images(input, Vec::new(), events).await
     }
 
-    /// 带图片的一轮。
-    ///
-    /// 图片以 `Part::Image` 混进用户消息，provider 侧会转成 base64
-    /// data URL —— 模型能直接看到截图，不用先落盘再让它 fs_read。
     /// 预算耗尽了吗？返回用掉的 token 数（用于报错信息）。
     ///
     /// 两个维度：单轮与单会话。`usage_at_turn_start` 是这一轮开始时的
@@ -774,6 +770,44 @@ impl Agent {
             }
         }
         None
+    }
+
+    /// 记一条 trace：这一步发出去多大、模型回了什么、花了多少。
+    ///
+    /// 写失败只 warn —— trace 是排查用的旁路数据，它写不进去不能
+    /// 把正在跑的对话搞断。
+    #[allow(clippy::too_many_arguments)]
+    fn trace_step(
+        &self,
+        turn: &TurnId,
+        step: u32,
+        shape: (usize, u64),
+        text: &str,
+        thinking: &str,
+        tool_calls: &[zex_core::ToolCall],
+        usage: zex_core::Usage,
+        elapsed: Duration,
+    ) {
+        let rec = zex_store::traces::TraceRecord {
+            session_id: self.session.as_str().to_string(),
+            turn_id: turn.as_str().to_string(),
+            step,
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            message_count: shape.0,
+            prompt_tokens: shape.1,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            text: text.to_string(),
+            thinking: thinking.to_string(),
+            tool_calls: serde_json::to_string(tool_calls).unwrap_or_else(|_| "[]".to_string()),
+            elapsed_ms: elapsed.as_millis() as u64,
+        };
+        if let Err(e) = self.store.append_trace(&rec) {
+            tracing::warn!(error = %e, "写 trace 失败");
+        }
     }
 
     /// 带图片的一轮。
@@ -904,6 +938,9 @@ impl Agent {
             }
 
             let req = self.build_request();
+            // 这一步发出去多大 + 耗时：trace 要记
+            let shape = Self::request_shape(&req);
+            let step_started = std::time::Instant::now();
             let streamed = match self.stream_once(req, &turn, events).await {
                 Ok(v) => Ok(v),
                 // 输出被上限截断：这一轮的半截工具调用不能进历史（协议要求
@@ -957,6 +994,16 @@ impl Agent {
             };
 
             self.usage.add(usage);
+            self.trace_step(
+                &turn,
+                step,
+                shape,
+                &text,
+                &thinking,
+                &tool_calls,
+                usage,
+                step_started.elapsed(),
+            );
 
             let assistant = Message::Assistant {
                 content: if thinking.is_empty() {
@@ -1289,6 +1336,19 @@ impl Agent {
                 other => other.clone(),
             })
             .collect()
+    }
+
+    /// 估算一个请求发出去有多大：(消息条数含 system, 估算 prompt token)。
+    fn request_shape(req: &ChatRequest) -> (usize, u64) {
+        let mut tokens = 0usize;
+        let mut count = 0usize;
+        if let Some(sys) = &req.system {
+            tokens += context::estimate_tokens(sys);
+            count += 1;
+        }
+        tokens += context::estimate_history_tokens(&req.messages);
+        count += req.messages.len();
+        (count, tokens as u64)
     }
 
     /// 发起一次流式请求，把增量推成事件，返回聚合结果。

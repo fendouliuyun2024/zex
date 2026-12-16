@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use zex_core::{Error, Result};
 
 /// 当前 schema 版本。新增迁移时 +1。
-pub const LATEST: i64 = 8;
+pub const LATEST: i64 = 9;
 
 /// 跑完所有未应用的迁移。
 pub fn run(conn: &Connection) -> Result<()> {
@@ -33,6 +33,7 @@ pub fn run(conn: &Connection) -> Result<()> {
             5 => v6_automations(conn)?,
             6 => v7_session_instructions(conn)?,
             7 => v8_whiteboards(conn)?,
+            8 => v9_traces(conn)?,
             other => {
                 // 正常情况下不可达：version 已在上面校验过 <= LATEST
                 return Err(Error::Store(format!("迁移分支缺失: 版本 {other}")));
@@ -277,6 +278,44 @@ fn v7_session_instructions(conn: &Connection) -> Result<()> {
 ///
 /// `closed_at` 承担生命周期：一轮任务结束就关，下次需要再开新的。
 /// 已关闭的白板不删 —— 用户回看"当时它们商量了什么"要靠它。
+/// v9：每步模型调用的 trace。
+///
+/// 排查「它当时到底给模型看了什么、模型回了什么」靠它。之前只有
+/// messages 表（成功落库的消息）和 audit（操作审计），中间那一层
+/// 「这一次请求发出去的完整内容 + 模型原始回复」没有留痕。
+fn v9_traces(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS traces (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id    TEXT NOT NULL,
+            turn_id       TEXT NOT NULL,
+            -- 本轮第几步（从 1 起）
+            step          INTEGER NOT NULL,
+            at            INTEGER NOT NULL,
+            -- 发出去的消息条数（含 system）
+            message_count INTEGER NOT NULL,
+            -- 发出去时的估算 prompt token
+            prompt_tokens INTEGER NOT NULL,
+            -- provider 报的实际用量
+            input_tokens  INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            -- 模型的回复
+            text          TEXT NOT NULL DEFAULT '',
+            thinking      TEXT NOT NULL DEFAULT '',
+            -- 工具调用（JSON 数组）
+            tool_calls    TEXT NOT NULL DEFAULT '[]',
+            -- 这一步的耗时（毫秒）
+            elapsed_ms    INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, id);
+        "#,
+    )
+    .map_err(|e| Error::Store(format!("建 traces 表失败: {e}")))?;
+    Ok(())
+}
+
 fn v8_whiteboards(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         r#"
@@ -341,6 +380,7 @@ mod tests {
                 "sessions",
                 "sub_agents",
                 "tasks",
+                "traces",
                 "whiteboard_notes",
                 "whiteboards"
             ]

@@ -100,6 +100,8 @@ pub struct Outcome {
     pub error: Option<String>,
     /// 这一轮是怎么结束的（`Completed` / `BudgetExhausted` / …）。
     pub end_reason: Option<String>,
+    /// 这一轮写了多少条 trace。
+    pub trace_count: usize,
     /// 临时目录的生命周期靠它顶着 —— 断言跑完之前不能被删。
     _dir: tempfile::TempDir,
 }
@@ -140,6 +142,8 @@ pub async fn run(case: &Case) -> Outcome {
     cfg.max_tokens_per_turn = case.max_tokens_per_turn;
 
     let store = Store::open(cwd.join("zex.db")).expect("建库");
+    // 留一份句柄：跑完之后要查 trace 写了没有
+    let probe = store.clone();
     let mut agent = match zex_agent::Agent::new(cfg, zex_tools::default_tools(), store) {
         Ok(a) => a,
         Err(e) => {
@@ -150,6 +154,7 @@ pub async fn run(case: &Case) -> Outcome {
                 requests: Vec::new(),
                 error: Some(format!("建 agent 失败: {e}")),
                 end_reason: None,
+                trace_count: 0,
                 _dir: dir,
             };
         }
@@ -199,6 +204,7 @@ pub async fn run(case: &Case) -> Outcome {
         requests,
         error,
         end_reason,
+        trace_count: probe.count_traces().unwrap_or(0),
         _dir: dir,
     }
 }

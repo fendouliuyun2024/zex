@@ -335,3 +335,29 @@ async fn budget_not_exhausted_runs_to_completion() {
     let outcome = zex_eval::run(&case).await;
     outcome.verify(&case).expect("用例失败");
 }
+
+/// 每一步都留下 trace —— 排查「它当时到底看到了什么」靠它。
+#[tokio::test]
+async fn traces_are_recorded_per_step() {
+    let case = Case {
+        name: "每步写一条 trace",
+        prompt: "写个文件".into(),
+        window: None,
+        max_tokens_per_turn: None,
+        replies: vec![
+            Reply::tool("fs_write", json!({"path": "a.txt", "content": "1"})),
+            Reply::Text("写好了".into()),
+        ],
+        check: |o| {
+            // 两步：一次工具调用 + 一次最终回复 → 两条 trace
+            assert_eq!(
+                o.trace_count, 2,
+                "每步该有一条 trace，实际 {}",
+                o.trace_count
+            );
+            Ok(())
+        },
+    };
+    let outcome = zex_eval::run(&case).await;
+    outcome.verify(&case).expect("用例失败");
+}

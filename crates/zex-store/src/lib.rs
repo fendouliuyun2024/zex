@@ -27,6 +27,7 @@ pub mod msg;
 pub mod session;
 pub mod subagents;
 pub mod tasks;
+pub mod traces;
 pub mod whiteboard;
 
 use std::path::Path;
