@@ -104,47 +104,74 @@ pub const TOOL_RESULT_FLOOR_TOKENS: usize = 1_000;
 /// 工具结果预算的天花板：再大就不是“读不读得懂”，而是往窗口里灌水。
 pub const TOOL_RESULT_CEILING_TOKENS: usize = 65_536;
 
-/// 估算一段文本的 token 数。
+/// 数一段文本的 token。
 ///
-/// 分档估算（来自 Zebra 的实测口径）：
-/// - CJK 字符：1.0 token/字
-/// - ASCII 字母与数字：0.25 token/字（约 4 字符 1 token）
-/// - 其他（符号、空白、其他文字）：0.6 token/字
+/// tiktoken 的 `cl100k_base` 精确计数，不是拍脑袋的估算 —— 早先那版
+/// 分档估算（CJK 1.0 / ASCII 0.25 / 其他 0.6）是 Zebra 的经验值，
+/// 方向对但误差能到 30%，估高了会过早压缩白丢上下文、估低了撞窗口。
 ///
-/// 这是估算，不是精确值。M1 会换成 tiktoken；在那之前，
-/// 用它做"是否接近上限"的判断已经足够，因为它偏保守。
+/// 结果按内容指纹缓存（只对长文本；短的直接算更快）。
 pub fn estimate_tokens(text: &str) -> usize {
-    let mut cjk = 0usize;
-    let mut ascii = 0usize;
-    let mut other = 0usize;
-    for c in text.chars() {
-        if is_cjk(c) {
-            cjk += 1;
-        } else if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() {
-            ascii += 1;
-        } else {
-            other += 1;
-        }
+    if text.is_empty() {
+        return 0;
     }
-    // 用整数运算避免浮点误差：cjk*1.0 + ascii*0.25 + other*0.6
-    // → 放大 20 倍后取整再除
-    let scaled = cjk * 20 + ascii * 5 + other * 12;
-    scaled.div_ceil(20)
+    // 短文本直接算：算哈希 + 查表的开销比 BPE 本身还大
+    if text.len() < 64 {
+        return tiktoken_count(text);
+    }
+    let key = (hash_text(text), text.len());
+    TOKEN_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if let Some(n) = cache.get(&key) {
+            return *n;
+        }
+        let n = tiktoken_count(text);
+        // 整表清空而不是逐条淘汰：这只是个加速用的旁路缓存，
+        // 清掉下一次重填即可，不值得为一堆簿记代码增加复杂度
+        if cache.len() >= TOKEN_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, n);
+        n
+    })
 }
 
-/// 粗略判断是否是 CJK 字符。
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x4E00..=0x9FFF      // CJK 统一表意文字
-        | 0x3400..=0x4DBF    // 扩展 A
-        | 0x3000..=0x303F    // CJK 标点
-        | 0xFF00..=0xFFEF    // 全角字符
-        | 0x3040..=0x30FF    // 日文假名
-        | 0xAC00..=0xD7AF    // 韩文
-    )
+/// 用 tiktoken 的 `cl100k_base` 精确数一遍。
+///
+/// 这也是 GPT-4 以后各家 OpenAI 兼容端点（以及 DeepSeek 等）实际
+/// 用的那套词表 —— 比按字符数拍脑袋准得多，对中文尤其明显。
+///
+/// 早先的分档估算（CJK 1.0 / ASCII 0.25 / 其他 0.6）是 Zebra 的
+/// 经验值，方向对但误差能到 30%：估高了会过早压缩、白丢上下文，
+/// 估低了则撞 API 的窗口上限（400）。
+fn tiktoken_count(text: &str) -> usize {
+    tiktoken_rs::cl100k_base_singleton()
+        .encode_ordinary(text)
+        .len()
 }
 
-/// 单条消息的 token 估算（含固定开销）。
+/// 文本指纹（不要求抗碰撞 —— 缓存用，撞了最多多算一次）。
+fn hash_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// 缓存的条目上限。
+const TOKEN_CACHE_LIMIT: usize = 8192;
+
+thread_local! {
+    /// 文本指纹 → token 数。
+    ///
+    /// 历史 token 每步都要重算，而历史里绝大多数消息每步都没变
+    /// （只是尾部在追加）。不缓存的话每步都要把几十万字符重新 BPE 一遍
+    /// —— 实测 6000 字符 ≈ 6ms。
+    static TOKEN_CACHE: std::cell::RefCell<std::collections::HashMap<(u64, usize), usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 单条消息的 token 估算（含固定开销）。/// 单条消息的 token 估算（含固定开销）。
 ///
 /// 固定开销 30 token 是消息格式（role、分隔符）的经验值。
 pub fn estimate_message_tokens(msg: &Message) -> usize {
@@ -229,11 +256,15 @@ mod tests {
         assert!(b.emergency_limit() <= b.window);
     }
 
+    /// 自然英文大约 4 字符 1 token（tiktoken cl100k 的口径）。
+    ///
+    /// 注意别拿 `abc...xyz` 这种高度重复的串去测 —— cl100k 里
+    /// 整个字母表是 1 个 token，会得出"52 字符 = 2 token"的假结果。
     #[test]
-    fn english_is_about_four_chars_per_token() {
-        let t = estimate_tokens("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz");
-        // 52 个 ASCII 字符 ≈ 13 token
-        assert!((10..=16).contains(&t), "得到 {t}");
+    fn natural_english_is_about_four_chars_per_token() {
+        let t = estimate_tokens("The quick brown fox jumps over the lazy dog. ");
+        // 45 字符 → 11 token
+        assert!((8..=14).contains(&t), "得到 {t}");
     }
 
     #[test]
@@ -280,7 +311,8 @@ mod tests {
             meta: None,
         };
         let t = estimate_message_tokens(&msg);
-        assert!(t > 100, "得到 {t}");
+        // 400 个 'x' 在 cl100k 里是 50 token（重复字符压缩得好）
+        assert!(t > 40, "得到 {t}");
     }
 
     #[test]

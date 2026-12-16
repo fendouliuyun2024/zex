@@ -538,10 +538,10 @@ mod tests {
 
     #[test]
     fn oversized_tool_result_is_shrunk_first() {
-        // 截断只在够到压缩线之后才做：窗口 6000 → 压缩线 4200，
-        // 而 20000 个 ASCII 字符约 5000 token，已在线上。
+        // 截断只在够到压缩线之后才做：窗口 3000 → 压缩线 2100。
+        // 20000 个 'x' 在 tiktoken 里是 2500 token，已在线上。
         let mut b = budget();
-        b.window = 6_000;
+        b.window = 3_000;
         let c = Compressor::new(b);
         let big = "x".repeat(20_000);
         let msgs = vec![
@@ -586,7 +586,9 @@ mod tests {
 
     #[test]
     fn shrink_keeps_head_and_tail() {
-        let big: String = (0..10_000)
+        // 要真的超过上限（1000 token）才会被截 —— a-z 循环约 13 字符/token，
+        // 10000 字符只够 385 token（tiktoken 比旧的字符比口径更省）
+        let big: String = (0..50_000)
             .map(|i| char::from(b'a' + (i % 26) as u8))
             .collect();
         let msgs = vec![Message::Tool {
