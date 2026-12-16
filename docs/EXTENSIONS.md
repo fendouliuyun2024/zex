@@ -415,7 +415,7 @@ opt-level = 3
 gpui-shell 自述处于 M0：「脚本 API 预计会变」。所以：
 
 - 依赖钉死 `=0.9.1`，升级是一次显式动作，不是 `cargo update` 的副作用；
-- 集成代码全部关在 `crates/zex-extension` 里，`bin/zex.rs` 只碰它的公开接口。
+- 集成代码全部关在 `crates/zex-extension` 里，`bin/zex/` 只碰它的公开接口。
 
 升级到 0.10 需要连带升 `gpui-kit`（0.9 → 0.10），届时 `ScriptView` 的挂载方式
 会变简单（上游公开了 `instantiate` / `ScriptView::new`），可以顺手把 per-plugin

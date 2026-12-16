@@ -1,7 +1,7 @@
 # Zex 界面设计 · 文生图提示词
 
 > 用途：用文生图工具（Midjourney / DALL·E / Stable Diffusion / Flux）产出 Zex 桌面端的
-> 界面设计稿，用于确定视觉方向，再据此改造 `crates/zex-app/src/bin/zex.rs`。
+> 界面设计稿，用于确定视觉方向，再据此改造 `crates/zex-app/src/bin/zex/`。
 >
 > ⚠️ **先说清楚能期待什么**：文生图工具对界面里的文字几乎一定会拼错（尤其中文）。
 > 所以用它看**布局、配色、层次、气质**是可靠的，指望它输出可用的文案是妄想。

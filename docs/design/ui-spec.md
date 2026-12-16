@@ -1,7 +1,7 @@
 # Zex 界面规格 · 最终产品形态
 
 > 这份文档描述 Zex **最终产品**的界面，不是当前实现。
-> 当前 `crates/zex-app/src/bin/zex.rs` 只有一个对话窗口，是能跑的原型；
+> 当前 `crates/zex-app/src/bin/zex/` 只有一个对话窗口，是能跑的原型；
 > 本文是目标，差距清单见文末。
 >
 > 配套文档：[ui-prompt.md](ui-prompt.md)（文生图提示词）、
@@ -421,7 +421,7 @@ cargo workspace，12 个 crate。先编译看看。
 
 ## 七、和当前实现的差距清单
 
-当前 `crates/zex-app/src/bin/zex.rs` 已有的：
+当前 `crates/zex-app/src/bin/zex/` 已有的：
 单窗口、消息列表（纯文本）、内嵌审批条、单行输入框、发送按钮、
 风险标签文字、流式 token 追加。
 
