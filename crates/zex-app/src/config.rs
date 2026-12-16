@@ -292,6 +292,16 @@ pub struct FileConfig {
     /// 强制分栏只会逼用户把话切碎。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_profile: Option<String>,
+
+    /// 单轮 token 预算上限。`None` = 不限。
+    ///
+    /// 用 token 而不是金额：各家定价随时变，把价格表钉进代码等于
+    /// 埋一颗定时炸弹（改价就得发版）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_turn: Option<u64>,
+    /// 单个会话累计 token 预算上限。`None` = 不限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_session: Option<u64>,
 }
 
 /// 外观偏好。
@@ -359,6 +369,10 @@ pub struct ResolvedConfig {
     /// 只有默认那个模型带参数：切换模型走的是请求级覆盖，
     /// 那时由 `params_for` 现查，不必让 ResolvedConfig 背着全部。
     pub model_params: ModelParams,
+    /// 单轮 token 预算上限（见 [`FileConfig::max_tokens_per_turn`]）。
+    pub max_tokens_per_turn: Option<u64>,
+    /// 会话累计 token 预算上限。
+    pub max_tokens_per_session: Option<u64>,
 }
 
 impl ResolvedConfig {
@@ -429,6 +443,9 @@ pub fn load() -> Result<ResolvedConfig> {
             // 环境变量路径没有配置文件可读，也没有人格
             persona: None,
             user_profile: None,
+            // 走环境变量时这些也读不到，一律不限
+            max_tokens_per_turn: None,
+            max_tokens_per_session: None,
         });
     }
 
@@ -513,6 +530,8 @@ pub fn load() -> Result<ResolvedConfig> {
         // 空内容当没设：用户把字删干净了，就该回到默认语气
         persona: file.persona.filter(|p| !p.is_empty()),
         user_profile: file.user_profile.filter(|p| !p.trim().is_empty()),
+        max_tokens_per_turn: file.max_tokens_per_turn,
+        max_tokens_per_session: file.max_tokens_per_session,
     })
 }
 

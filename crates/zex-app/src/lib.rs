@@ -459,6 +459,7 @@ fn agent_config_for(
         // 模型参数跟着配置走：温度决定"同样的问法给不给同样的答案"，
         // 是用户最容易感知的一项
         .with_model_params(cfg.model_params.temperature, cfg.model_params.max_tokens)
+        .with_token_budget(cfg.max_tokens_per_turn, cfg.max_tokens_per_session)
 }
 
 /// 同上，但额外挂上一些工具（例如 MCP 服务提供的）。

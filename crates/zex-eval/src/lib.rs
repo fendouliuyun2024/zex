@@ -62,6 +62,8 @@ pub struct Case {
     /// 调小它可以在几轮之内就逼出压缩 —— 真实窗口是 128k，
     /// 按真实值跑一个压缩用例要先灌十几万 token，那不可能当回归测试。
     pub window: Option<usize>,
+    /// 单轮 token 预算。`None` 不限。
+    pub max_tokens_per_turn: Option<u64>,
 }
 
 /// 便捷构造：只有名字、提示、剧本和断言。
@@ -96,6 +98,8 @@ pub struct Outcome {
     pub requests: Vec<serde_json::Value>,
     /// 本轮如果出错，这里是错误信息。
     pub error: Option<String>,
+    /// 这一轮是怎么结束的（`Completed` / `BudgetExhausted` / …）。
+    pub end_reason: Option<String>,
     /// 临时目录的生命周期靠它顶着 —— 断言跑完之前不能被删。
     _dir: tempfile::TempDir,
 }
@@ -133,6 +137,7 @@ pub async fn run(case: &Case) -> Outcome {
     if let Some(w) = case.window {
         cfg.budget.window = w;
     }
+    cfg.max_tokens_per_turn = case.max_tokens_per_turn;
 
     let store = Store::open(cwd.join("zex.db")).expect("建库");
     let mut agent = match zex_agent::Agent::new(cfg, zex_tools::default_tools(), store) {
@@ -144,6 +149,7 @@ pub async fn run(case: &Case) -> Outcome {
                 tool_calls: Vec::new(),
                 requests: Vec::new(),
                 error: Some(format!("建 agent 失败: {e}")),
+                end_reason: None,
                 _dir: dir,
             };
         }
@@ -155,6 +161,7 @@ pub async fn run(case: &Case) -> Outcome {
         // ToolCallEnd 只带 call_id，工具名在 ToolCallBegin 里 —— 按 id 配对。
         let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut out = Vec::new();
+        let mut end_reason = None;
         while let Some(ev) = rx.recv().await {
             match ev {
                 zex_core::CoreEvent::ToolCallBegin { call_id, name, .. } => {
@@ -166,15 +173,18 @@ pub async fn run(case: &Case) -> Outcome {
                         .unwrap_or_else(|| "(未知)".to_string());
                     out.push(ToolInvocation { name, ok });
                 }
+                zex_core::CoreEvent::TurnEnded { reason, .. } => {
+                    end_reason = Some(format!("{reason:?}"));
+                }
                 _ => {}
             }
         }
-        out
+        (out, end_reason)
     });
 
     let turned = agent.run_turn(case.prompt.clone(), Some(&tx)).await;
     drop(tx);
-    let tool_calls = collected.await.unwrap_or_default();
+    let (tool_calls, end_reason) = collected.await.unwrap_or_default();
 
     let (final_text, error) = match turned {
         Ok(t) => (t, None),
@@ -188,6 +198,7 @@ pub async fn run(case: &Case) -> Outcome {
         tool_calls,
         requests,
         error,
+        end_reason,
         _dir: dir,
     }
 }

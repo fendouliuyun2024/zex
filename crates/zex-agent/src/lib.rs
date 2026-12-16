@@ -96,6 +96,19 @@ pub struct AgentConfig {
     /// 和执行权限无关（那是 `scope` 的事）—— 一个只读的自动任务同样
     /// 不该停下来问问题。
     pub automation: Option<String>,
+    /// 单轮最多花多少 token（输入 + 输出）。`None` = 不限。
+    ///
+    /// 到了就停下并报 [`EndReason::BudgetExhausted`] —— 后台定时任务
+    /// 没人看着，跑飞了就是真金白银。**是单轮**：用户下一句话会开新的一轮，
+    /// 预算重新计。
+    ///
+    /// 用 token 而不是金额：各家定价随时变，把价格表钉进代码等于给自己
+    /// 埋一颗定时炸弹（改价就得发版）。
+    pub max_tokens_per_turn: Option<u64>,
+    /// 单个会话累计最多花多少 token。`None` = 不限。
+    ///
+    /// 和上面的区别：这个跨轮累计，用来兜住「一句话聊一整天」的会话。
+    pub max_tokens_per_session: Option<u64>,
     /// 审批等待时长。
     pub approval_timeout: Duration,
     /// 采样温度。None = 用服务端默认（通常是 1.0）。
@@ -174,6 +187,8 @@ impl AgentConfig {
             mode: Mode::Confirm,
             scope: None,
             automation: None,
+            max_tokens_per_turn: None,
+            max_tokens_per_session: None,
             approval_timeout: approval::DEFAULT_TIMEOUT,
             temperature: None,
             thinking: zex_llm::ThinkingEffort::Off,
@@ -205,6 +220,13 @@ impl AgentConfig {
     /// 设定人格。空内容等于不设。
     pub fn with_persona(mut self, persona: Option<Persona>) -> Self {
         self.persona = persona.filter(|p| !p.is_empty());
+        self
+    }
+
+    /// 设置 token 预算上限（单轮 / 单会话）。`None` = 不限。
+    pub fn with_token_budget(mut self, per_turn: Option<u64>, per_session: Option<u64>) -> Self {
+        self.max_tokens_per_turn = per_turn;
+        self.max_tokens_per_session = per_session;
         self
     }
 
@@ -734,6 +756,30 @@ impl Agent {
     ///
     /// 图片以 `Part::Image` 混进用户消息，provider 侧会转成 base64
     /// data URL —— 模型能直接看到截图，不用先落盘再让它 fs_read。
+    /// 预算耗尽了吗？返回用掉的 token 数（用于报错信息）。
+    ///
+    /// 两个维度：单轮与单会话。`usage_at_turn_start` 是这一轮开始时的
+    /// 累计值 —— 单轮预算按差值算，不然跑了很久的会话一开新轮就立刻超支。
+    fn budget_exhausted(&self, usage_at_turn_start: u64) -> Option<u64> {
+        let used = self.usage.total();
+        let in_turn = used.saturating_sub(usage_at_turn_start);
+        if let Some(limit) = self.cfg.max_tokens_per_turn {
+            if in_turn >= limit {
+                return Some(in_turn);
+            }
+        }
+        if let Some(limit) = self.cfg.max_tokens_per_session {
+            if used >= limit {
+                return Some(used);
+            }
+        }
+        None
+    }
+
+    /// 带图片的一轮。
+    ///
+    /// 图片以 `Part::Image` 混进用户消息，provider 侧会转成 base64
+    /// data URL —— 模型能直接看到截图，不用先落盘再让它 fs_read。
     pub async fn run_turn_with_images(
         &mut self,
         input: impl Into<String>,
@@ -770,10 +816,28 @@ impl Agent {
         // 说明模型没按提醒拆分，继续重试只是烧钱。
         let mut truncation_retried = false;
         let started = std::time::Instant::now();
+        // 这一轮开始时已经花掉的量 —— 单轮预算按差值算，
+        // 不然跑了很久的会话一开新轮就立刻报超支
+        let usage_at_turn_start = self.usage.total();
 
         loop {
             if self.cancelled.load(Ordering::SeqCst) {
                 end_reason = EndReason::Cancelled;
+                break;
+            }
+
+            // 花钱的闸。放在最前面：都超支了就别再发下一次请求。
+            //
+            // 没有这个的话，一个跑飞的自动任务能烧一整夜 —— 没人看着，
+            // 审批超时按拒绝不会拦（那是"要不要做这件事"，不是"还能不能继续"）。
+            if let Some(spent) = self.budget_exhausted(usage_at_turn_start) {
+                end_reason = EndReason::BudgetExhausted;
+                self.emit(
+                    CoreEvent::Warning {
+                        message: format!("本轮已用 {} token，超过预算上限，先停下。", spent),
+                    },
+                    events,
+                );
                 break;
             }
 

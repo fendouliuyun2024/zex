@@ -18,6 +18,7 @@ async fn tool_call_lands_on_disk() {
         name: "fs_write 落到磁盘",
         prompt: "写个文件".into(),
         window: None,
+        max_tokens_per_turn: None,
         replies: vec![
             Reply::tool("fs_write", json!({"path": "a.txt", "content": "hello"})),
             Reply::Text("写好了".into()),
@@ -42,6 +43,7 @@ async fn failed_tool_does_not_abort_turn() {
         name: "工具失败后继续",
         prompt: "读个不存在的文件".into(),
         window: None,
+        max_tokens_per_turn: None,
         replies: vec![
             Reply::tool("fs_read", json!({"path": "nope.txt"})),
             Reply::Text("文件不存在".into()),
@@ -68,6 +70,7 @@ async fn multiple_steps_in_one_turn() {
         name: "多步工具调用",
         prompt: "建两个文件".into(),
         window: None,
+        max_tokens_per_turn: None,
         replies: vec![
             Reply::tool("fs_write", json!({"path": "one.txt", "content": "1"})),
             Reply::tool("fs_write", json!({"path": "two.txt", "content": "2"})),
@@ -93,6 +96,7 @@ async fn parallel_tool_calls() {
         name: "一次调多个工具",
         prompt: "建两个文件".into(),
         window: None,
+        max_tokens_per_turn: None,
         replies: vec![
             Reply::Tools(vec![
                 ("fs_write".into(), json!({"path": "x.txt", "content": "x"})),
@@ -118,6 +122,7 @@ async fn plain_answer_ends_turn() {
         name: "纯文本回复",
         prompt: "打个招呼".into(),
         window: None,
+        max_tokens_per_turn: None,
         replies: vec![Reply::Text("你好".into())],
         check: |o| {
             assert!(o.tool_calls.is_empty(), "不该调工具");
@@ -137,6 +142,7 @@ async fn edit_tool_replaces_only_target() {
         name: "fs_edit 局部替换",
         prompt: "改一下".into(),
         window: None,
+        max_tokens_per_turn: None,
         replies: vec![
             Reply::tool(
                 "fs_write",
@@ -171,6 +177,7 @@ async fn compression_triggers_and_summarizes() {
         name: "上下文压缩触发摘要",
         prompt: big,
         window: Some(1000),
+        max_tokens_per_turn: None,
         replies: vec![
             Reply::tool("fs_write", json!({"path": "a.txt", "content": "1"})),
             Reply::tool("fs_write", json!({"path": "b.txt", "content": "2"})),
@@ -200,6 +207,7 @@ async fn oversized_tool_result_is_shrunk() {
         name: "超长工具结果被截断",
         prompt: "读一个大文件".into(),
         window: None,
+        max_tokens_per_turn: None,
         replies: vec![
             Reply::tool(
                 "fs_write",
@@ -239,6 +247,7 @@ async fn parallel_readonly_tools_keep_order() {
         name: "只读工具并行执行",
         prompt: "读两个文件".into(),
         window: None,
+        max_tokens_per_turn: None,
         replies: vec![
             Reply::tool("fs_write", json!({"path": "one.txt", "content": "1"})),
             Reply::tool("fs_write", json!({"path": "two.txt", "content": "2"})),
@@ -263,6 +272,63 @@ async fn parallel_readonly_tools_keep_order() {
             let p1 = s.find("one.txt").unwrap_or(usize::MAX);
             let p2 = s.find("two.txt").unwrap_or(usize::MAX);
             assert!(p1 < p2, "结果顺序该和调用顺序一致");
+            Ok(())
+        },
+    };
+    let outcome = zex_eval::run(&case).await;
+    outcome.verify(&case).expect("用例失败");
+}
+
+/// 单轮预算耗尽：停下并报 BudgetExhausted，而不是一直烧下去。
+///
+/// mock 每个响应报 110 token；预算 150 —— 第二次请求之后就该停。
+#[tokio::test]
+async fn turn_budget_stops_the_loop() {
+    let case = Case {
+        name: "单轮预算耗尽会停下",
+        prompt: "干一长串活".into(),
+        window: None,
+        max_tokens_per_turn: Some(150),
+        replies: vec![
+            Reply::tool("fs_write", json!({"path": "a.txt", "content": "1"})),
+            Reply::tool("fs_write", json!({"path": "b.txt", "content": "2"})),
+            Reply::tool("fs_write", json!({"path": "c.txt", "content": "3"})),
+            Reply::Text("永远到不了这里".into()),
+        ],
+        check: |o| {
+            assert_eq!(
+                o.end_reason.as_deref(),
+                Some("BudgetExhausted"),
+                "该以预算耗尽结束，实际: {:?}",
+                o.end_reason
+            );
+            assert!(
+                o.tool_calls.len() < 3,
+                "不该跑完剧本里的所有步骤，实际 {} 步",
+                o.tool_calls.len()
+            );
+            Ok(())
+        },
+    };
+    let outcome = zex_eval::run(&case).await;
+    outcome.verify(&case).expect("用例失败");
+}
+
+/// 预算没超的时候一切照常。
+#[tokio::test]
+async fn budget_not_exhausted_runs_to_completion() {
+    let case = Case {
+        name: "预算充足时正常跑完",
+        prompt: "写个文件".into(),
+        window: None,
+        max_tokens_per_turn: Some(1_000_000),
+        replies: vec![
+            Reply::tool("fs_write", json!({"path": "a.txt", "content": "1"})),
+            Reply::Text("完事".into()),
+        ],
+        check: |o| {
+            assert_eq!(o.end_reason.as_deref(), Some("Completed"));
+            assert_eq!(std::fs::read_to_string(o.cwd.join("a.txt")).unwrap(), "1");
             Ok(())
         },
     };
