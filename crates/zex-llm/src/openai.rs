@@ -12,6 +12,13 @@ use crate::sse::SseDecoder;
 use crate::{ChatRequest, ChatStream, ProviderConfig, StreamEvent, retry};
 
 /// 构造 `POST /v1/chat/completions` 的请求体。
+/// OpenAI 一侧的 prompt caching 是**服务端自动**的（前缀 >1024 token
+/// 就自动缓存、命中后输入按折扣计价），不需要也不能显式打点 ——
+/// 所以这里没有 Anthropic 那种 `cache_control`。
+///
+/// 自动缓存要求**前缀稳定**：system、tools 的顺序和内容每轮必须一字不差，
+/// 否则服务端会当成新前缀、永远命中不了。这个不变式由
+/// [`prompt_prefix_is_stable`] 的测试守着。
 pub fn build_body(model: &str, req: &ChatRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
 
@@ -629,6 +636,29 @@ mod tests {
         let evs =
             parse_chunk(r#"{"choices":[{"delta":{"reasoning_content":"thinking..."}}]}"#).unwrap();
         assert_eq!(evs, vec![StreamEvent::Thinking("thinking...".into())]);
+    }
+
+    /// 同样的 system + tools，两次构造的前缀必须字节级一致。
+    ///
+    /// OpenAI 兼容端点的 prompt caching 是自动的，命中与否**只看前缀
+    /// 有没有变**。前缀里混进任何随轮次变化的东西（时间戳、随机 id、
+    /// 不稳定的排序），缓存就永久失效 —— 输入 token 按全价重算。
+    #[test]
+    fn prompt_prefix_is_stable() {
+        let mk = || {
+            ChatRequest::new(vec![Message::user("hi")])
+                .with_system("你是 Zex。")
+                .with_tools(vec![tool()])
+        };
+        let a = build_body("m", &mk());
+        let b = build_body("m", &mk());
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap(),
+            "同样的输入两次构造必须完全一致，否则缓存永远命中不了"
+        );
+        // system 要排在 messages 最前面（顺序错了前缀就对不上）
+        assert_eq!(a["messages"][0]["role"], "system");
     }
 }
 

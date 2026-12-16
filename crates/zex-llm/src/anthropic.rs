@@ -19,6 +19,17 @@ use crate::{ChatRequest, ChatStream, ProviderConfig, StreamEvent, retry};
 /// Anthropic 要求的 API 版本头。
 pub const API_VERSION: &str = "2023-06-01";
 
+/// prompt caching 的断点标记。
+///
+/// Anthropic 的缓存是「打标记」式的：标记点**及之前**的前缀会被缓存，
+/// 5 分钟内同样的前缀再发就直接命中。命中的输入 token 只收 10% 的钱、
+/// 延迟也明显更低 —— 而 system prompt + 工具 schema 每一轮都是一模一样的，
+/// 不打标记等于每轮都按全价重算。
+///
+/// 每次请求最多 4 个断点。这里用 3 个：tools 末尾、system 末尾、
+/// 最后一条消息的末尾。
+const CACHE_BREAKPOINT: &str = "ephemeral";
+
 /// 构造 `POST /v1/messages` 的请求体。
 pub fn build_body(model: &str, req: &ChatRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
@@ -90,8 +101,14 @@ pub fn build_body(model: &str, req: &ChatRequest) -> Value {
         thinking = ?req.thinking,
         "发起对话请求"
     );
+    // system 用数组形式才能挂 `cache_control`（字符串形式挂不上）。
+    // 它是全请求里最稳的一段：每轮一字不变，缓存命中率最高。
     if let Some(system) = &req.system {
-        body["system"] = json!(system);
+        body["system"] = json!([{
+            "type": "text",
+            "text": system,
+            "cache_control": {"type": CACHE_BREAKPOINT},
+        }]);
     }
     // 思考与温度互斥：官方要求开了 extended thinking 就不能指定 temperature，
     // 两者同时发会被拒。用户既然选了思考强度，温度让位。
@@ -107,22 +124,52 @@ pub fn build_body(model: &str, req: &ChatRequest) -> Value {
     }
 
     if !req.tools.is_empty() {
-        body["tools"] = Value::Array(
-            req.tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        // 注意字段名是 input_schema，不是 parameters
-                        "input_schema": t.input_schema,
-                    })
+        let mut tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    // 注意字段名是 input_schema，不是 parameters
+                    "input_schema": t.input_schema,
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        // 断点打在最后一个工具上：整份 schema 一起进缓存。
+        // 工具集的顺序必须是稳定的，否则每轮都变成新前缀。
+        if let Some(last) = tools.last_mut() {
+            last["cache_control"] = json!({"type": CACHE_BREAKPOINT});
+        }
+        body["tools"] = Value::Array(tools);
     }
 
+    // 最后一个断点打在本轮最后一条消息上：历史前缀（工具 + system +
+    // 之前所有来回）全部命中上一轮的缓存，只有尾部那一小段要重新算。
+    mark_last_message_cacheable(&mut body);
+
     body
+}
+
+/// 给最后一条消息的最后一个 block 打上缓存断点。
+///
+/// 只对 Anthropic 认的几种 block 类型加：`thinking` 和 `redacted_thinking`
+/// 不接受 `cache_control` —— 加上去整个请求会被拒。
+fn mark_last_message_cacheable(body: &mut Value) {
+    let Some(msg) = body["messages"].as_array_mut().and_then(|v| v.last_mut()) else {
+        return;
+    };
+    let Some(blocks) = msg["content"].as_array_mut() else {
+        return;
+    };
+    // 从后往前找第一个能挂的：最后一个块可能是 thinking（不能挂）
+    for block in blocks.iter_mut().rev() {
+        let ty = block["type"].as_str().unwrap_or("");
+        if matches!(ty, "text" | "image" | "tool_use" | "tool_result") {
+            block["cache_control"] = json!({"type": CACHE_BREAKPOINT});
+            return;
+        }
+    }
 }
 
 /// 把内容片段转成 Anthropic 的 content block 数组。
@@ -401,10 +448,67 @@ mod tests {
     fn system_is_top_level_not_in_messages() {
         let req = ChatRequest::new(vec![Message::user("hi")]).with_system("be zex");
         let body = build_body("m", &req);
-        assert_eq!(body["system"], "be zex");
+        // 数组形式：为了能挂 cache_control（字符串形式挂不上）
+        assert_eq!(body["system"][0]["text"], "be zex");
+        assert_eq!(body["system"][0]["type"], "text");
         for m in body["messages"].as_array().unwrap() {
             assert_ne!(m["role"], "system", "system 不应出现在 messages 里");
         }
+    }
+
+    /// system / tools / 最后一条消息都得打上缓存断点。
+    ///
+    /// 不打的话每一轮都按全价重算整个前缀 —— 输入 token 成本差一个数量级。
+    #[test]
+    fn prompt_caching_breakpoints_are_set() {
+        let req = ChatRequest::new(vec![Message::user("hi")])
+            .with_system("be zex")
+            .with_tools(vec![tool()]);
+        let body = build_body("m", &req);
+
+        let bp = json!({"type": "ephemeral"});
+        assert_eq!(body["system"][0]["cache_control"], bp, "system 要打点");
+        assert_eq!(body["tools"][0]["cache_control"], bp, "最后一个工具要打点");
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            last["content"][0]["cache_control"], bp,
+            "最后一条消息要打点"
+        );
+    }
+
+    /// 带 thinking 的 assistant 消息：thinking 不回传，断点落在留下的 text 上。
+    ///
+    /// 顺带守住另一个不变式：thinking 块不上线（`cache_control` 也不该
+    /// 出现在它上面 —— 那种块不接受这个字段，整个请求会被拒）。
+    #[test]
+    fn cache_breakpoint_lands_on_text_when_thinking_is_stripped() {
+        let req = ChatRequest::new(vec![Message::Assistant {
+            content: vec![
+                zex_core::Part::Thinking { text: "想".into() },
+                zex_core::Part::text("答"),
+            ],
+            tool_calls: vec![],
+        }])
+        .with_system("s");
+        let body = build_body("m", &req);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "thinking 该被过滤掉，只剩 text");
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(
+            blocks[0].get("cache_control").is_some(),
+            "断点该落在 text 块上"
+        );
+    }
+
+    /// tools 的最后一个才打点（整份 schema 一起进缓存）。
+    #[test]
+    fn only_last_tool_gets_breakpoint() {
+        let req = ChatRequest::new(vec![Message::user("x")]).with_tools(vec![tool(), tool()]);
+        let body = build_body("m", &req);
+        let tools = body["tools"].as_array().unwrap();
+        assert!(tools[0].get("cache_control").is_none(), "第一个不该打点");
+        assert!(tools[1].get("cache_control").is_some(), "最后一个才打");
     }
 
     #[test]
