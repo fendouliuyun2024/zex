@@ -31,6 +31,8 @@ pub fn default_tools() -> Vec<Arc<dyn ErasedTool>> {
     let mut tools: Vec<Arc<dyn ErasedTool>> = vec![
         Arc::new(fs::FsRead),
         Arc::new(fs::FsWrite),
+        // 局部替换：改一行不必把整个文件重抄一遍
+        Arc::new(fs::FsEdit),
         Arc::new(shell::Shell),
         Arc::new(web::WebFetch),
         // 搜内容：自带 ripgrep 的引擎，不指望用户装过 rg

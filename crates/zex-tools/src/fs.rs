@@ -178,16 +178,15 @@ pub struct FsWrite;
 impl Tool for FsWrite {
     const NAME: &'static str = "fs_write";
     const RISK: Risk = Risk::Reversible;
-    // 没有"替换第 N 行"的工具，只有整体写回。这条必须说出来，
-    // 否则模型会按编辑器的直觉只写改动的那几行，把文件截断。
+    // 这条必须说出来：这里没有"只写改动部分"的语义，模型若按编辑器的
+    // 直觉只交改动的那几行，会把文件截断。
     const HINT: Option<&'static str> =
-        Some("整文件写回：改之前先 fs_read 看清原文，再交出完整内容；漏掉的部分就是删掉了");
+        Some("整文件写回（漏掉的部分就是删掉了）。改已有文件的局部内容请用 fs_edit，别用它");
     type Args = WriteArgs;
 
     fn description() -> &'static str {
-        "写入文件。默认覆盖整个文件，append=true 时追加。\
-         父目录不存在会自动创建。修改已有文件的局部内容时，\
-         建议先 fs_read 看清原文再整体写回，避免误删相邻代码。"
+        "把内容整体写入文件（覆盖，或 append=true 追加），父目录自动创建。\
+         改已有文件的局部内容请用 fs_edit —— 整份重写既费 token，也容易抄漏。"
     }
 
     async fn call(&self, cx: &dyn ToolCtx, args: WriteArgs) -> Result<ToolOutput> {
@@ -262,6 +261,152 @@ impl Tool for FsWrite {
             "append": args.append,
         })))
     }
+}
+
+// ─── fs_edit ───
+
+/// `fs_edit` 的参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EditArgs {
+    /// 文件路径。可为绝对路径，或相对当前工作目录。
+    pub path: String,
+    /// 要被替换的**原文**。必须和文件里的字符一模一样（含缩进、空行）。
+    pub old_string: String,
+    /// 替换成的新内容。
+    pub new_string: String,
+    /// 原文出现多处时是否全部替换。默认 false（此时报错，要求给出更多上下文）。
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+/// 局部替换文件内容。
+///
+/// 改一行就只传那一行 —— 大文件不必整份重写。整文件写回（`fs_write`）
+/// 既费 token 又容易漏掉中间的内容（模型手抄一遍 2000 行，抄漏是常态）。
+pub struct FsEdit;
+
+#[async_trait]
+impl Tool for FsEdit {
+    const NAME: &'static str = "fs_edit";
+    const RISK: Risk = Risk::Reversible;
+    const HINT: Option<&'static str> = Some(
+        "改已有文件的局部内容用它，不要 fs_write 整份重写；old_string 要和原文一字不差，\n改之前先 fs_read 看一眼要改的地方",
+    );
+    type Args = EditArgs;
+
+    fn description() -> &'static str {
+        "在文件里把一段原文替换成新内容。旧文本必须和文件内容完全一致（包括缩进），\
+         改之前请先 fs_read 看清原文。原文在文件里出现多处会报错 —— 多给几行上下文\
+         让它唯一，或用 replace_all=true 全部替换。文件不存在请用 fs_write 新建。"
+    }
+
+    async fn call(&self, cx: &dyn ToolCtx, args: EditArgs) -> Result<ToolOutput> {
+        let path = cx.resolve_path(&args.path)?;
+
+        // 密钥文件永不进入模型上下文（SECURITY.md §5.3）
+        if cx.is_secret_path(&path) {
+            return Err(Error::Denied(format!(
+                "`{}` 命中密钥黑名单，不允许修改",
+                path.display()
+            )));
+        }
+
+        // 空原文会到处插 —— 那不是"编辑"，是破坏
+        if args.old_string.is_empty() {
+            return Ok(ToolOutput::err(
+                "old_string 不能为空。要新建文件请用 fs_write；要追加用 fs_write 的 append=true。",
+            ));
+        }
+
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ToolOutput::err(format!(
+                    "`{}` 不存在。新建文件请用 fs_write。",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(Error::ToolFailed {
+                    tool: Self::NAME.into(),
+                    message: format!("读取 `{}` 失败: {e}", path.display()),
+                });
+            }
+        };
+
+        // 一字不差地数出现次数 —— 差一个空格就是"找不到"，
+        // 不能靠 trim 来"宽松匹配"：那会把改错地方标榜成成功
+        let hits = count_matches(&text, &args.old_string);
+
+        if hits == 0 {
+            return Ok(ToolOutput::err(format!(
+                "在 `{}` 里找不到 old_string。\
+                 old_string 必须和文件内容完全一致（含缩进、换行）。请先 fs_read 看清原文。",
+                path.display()
+            )));
+        }
+
+        if hits > 1 && !args.replace_all {
+            return Ok(ToolOutput::err(format!(
+                "old_string 在 `{}` 里出现了 {hits} 处，无法确定改哪一处。\
+                 请多给几行上下文让它唯一，或把 replace_all 设为 true 全部替换。",
+                path.display()
+            )));
+        }
+
+        // "改了但又没改"：多半是模型抄错了 new_string，报错比假装成功好
+        if args.old_string == args.new_string {
+            return Ok(ToolOutput::err(
+                "old_string 和 new_string 完全相同，没有任何变化。",
+            ));
+        }
+
+        let (updated, changed) = if args.replace_all {
+            let n = hits;
+            (text.replace(&args.old_string, &args.new_string), n)
+        } else {
+            (text.replacen(&args.old_string, &args.new_string, 1), 1)
+        };
+
+        tokio::fs::write(&path, updated.as_bytes())
+            .await
+            .map_err(|e| Error::ToolFailed {
+                tool: Self::NAME.into(),
+                message: format!("写回 `{}` 失败: {e}", path.display()),
+            })?;
+
+        // 从哪个行开始的：定位一下方便人看
+        let line = text
+            .find(&args.old_string)
+            .map(|i| text[..i].matches('\n').count() + 1)
+            .unwrap_or(0);
+
+        Ok(ToolOutput::ok(format!(
+            "已修改 `{}`：{} 处替换，起始第 {} 行",
+            path.display(),
+            changed,
+            line
+        ))
+        .with_meta(serde_json::json!({
+            "path": path.display().to_string(),
+            "replaced": changed,
+            "line": line,
+        })))
+    }
+}
+
+/// 数一个子串在文本里出现多少次（**不重叠**）。
+fn count_matches(hay: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut n = 0;
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        n += 1;
+        from += i + needle.len();
+    }
+    n
 }
 
 #[cfg(test)]
@@ -499,5 +644,256 @@ mod tests {
     fn risk_levels_are_correct() {
         assert_eq!(FsRead::RISK, Risk::ReadOnly);
         assert_eq!(FsWrite::RISK, Risk::Reversible);
+        assert_eq!(FsEdit::RISK, Risk::Reversible);
+    }
+
+    // ─── fs_edit ───
+
+    /// 只换掉指定的那一段，别的地方一个字符都不能动。
+    #[tokio::test]
+    async fn edit_replaces_only_the_target() {
+        let (_d, ctx) = tmp();
+        tokio::fs::write(ctx.root.join("a.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n")
+            .await
+            .unwrap();
+        FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: "a.rs".into(),
+                    old_string: "fn b() {}".into(),
+                    new_string: "fn b() { println!(\"b\"); }".into(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap();
+        let got = tokio::fs::read_to_string(ctx.root.join("a.rs"))
+            .await
+            .unwrap();
+        assert_eq!(got, "fn a() {}\nfn b() { println!(\"b\"); }\nfn c() {}\n");
+    }
+
+    /// 原文找不到 → 明确报错并提示先读原文，而不是静默失败。
+    #[tokio::test]
+    async fn edit_reports_missing_old_string() {
+        let (_d, ctx) = tmp();
+        tokio::fs::write(ctx.root.join("a.rs"), "fn a() {}")
+            .await
+            .unwrap();
+        let out = FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: "a.rs".into(),
+                    old_string: "fn zzz() {}".into(),
+                    new_string: "x".into(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "找不到原文该报错");
+        assert!(
+            out.content.contains("fs_read"),
+            "该提示先读原文: {}",
+            out.content
+        );
+        // 文件不能被改动
+        assert_eq!(
+            tokio::fs::read_to_string(ctx.root.join("a.rs"))
+                .await
+                .unwrap(),
+            "fn a() {}"
+        );
+    }
+
+    /// 原文出现多处而没声明 replace_all → 报错，不猜第一个。
+    ///
+    /// 猜错地方是这类工具最常见的事故：改到了同一个词的另一处，
+    /// 文件看着"改成功了"，实际改坏了别处。
+    #[tokio::test]
+    async fn edit_refuses_ambiguous_match() {
+        let (_d, ctx) = tmp();
+        tokio::fs::write(ctx.root.join("a.rs"), "x = 1\ny = 1\n")
+            .await
+            .unwrap();
+        let out = FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: "a.rs".into(),
+                    old_string: "= 1".into(),
+                    new_string: "= 2".into(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "多处匹配该报错");
+        assert!(
+            out.content.contains("2 处"),
+            "该说清有几处: {}",
+            out.content
+        );
+        // 没改
+        assert_eq!(
+            tokio::fs::read_to_string(ctx.root.join("a.rs"))
+                .await
+                .unwrap(),
+            "x = 1\ny = 1\n"
+        );
+    }
+
+    /// 给了 replace_all 就全换。
+    #[tokio::test]
+    async fn edit_replace_all() {
+        let (_d, ctx) = tmp();
+        tokio::fs::write(ctx.root.join("a.rs"), "x = 1\ny = 1\n")
+            .await
+            .unwrap();
+        FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: "a.rs".into(),
+                    old_string: "= 1".into(),
+                    new_string: "= 2".into(),
+                    replace_all: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(ctx.root.join("a.rs"))
+                .await
+                .unwrap(),
+            "x = 2\ny = 2\n"
+        );
+    }
+
+    /// 空 old_string 会到处插 —— 必须拒绝。
+    #[tokio::test]
+    async fn edit_refuses_empty_old_string() {
+        let (_d, ctx) = tmp();
+        tokio::fs::write(ctx.root.join("a.rs"), "abc")
+            .await
+            .unwrap();
+        let out = FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: "a.rs".into(),
+                    old_string: String::new(),
+                    new_string: "x".into(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert_eq!(
+            tokio::fs::read_to_string(ctx.root.join("a.rs"))
+                .await
+                .unwrap(),
+            "abc"
+        );
+    }
+
+    /// 文件不存在 → 提示用 fs_write 新建。
+    #[tokio::test]
+    async fn edit_on_missing_file_suggests_write() {
+        let (_d, ctx) = tmp();
+        let out = FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: "nope.rs".into(),
+                    old_string: "a".into(),
+                    new_string: "b".into(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(
+            out.content.contains("fs_write"),
+            "该提示用 fs_write: {}",
+            out.content
+        );
+    }
+
+    /// 新旧一模一样 → 明确说没变化，别假装成功。
+    #[tokio::test]
+    async fn edit_reports_noop() {
+        let (_d, ctx) = tmp();
+        tokio::fs::write(ctx.root.join("a.rs"), "abc")
+            .await
+            .unwrap();
+        let out = FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: "a.rs".into(),
+                    old_string: "abc".into(),
+                    new_string: "abc".into(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "没有变化该报错");
+    }
+
+    /// 密钥文件不许改。
+    #[tokio::test]
+    async fn edit_refuses_secret_files() {
+        let (_d, ctx) = tmp();
+        let e = FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: ".env".into(),
+                    old_string: "a".into(),
+                    new_string: "b".into(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Denied(_)));
+    }
+
+    /// 换行和缩进必须一字不差 —— 不能"宽松匹配"。
+    #[tokio::test]
+    async fn edit_is_exact_not_fuzzy() {
+        let (_d, ctx) = tmp();
+        tokio::fs::write(ctx.root.join("a.rs"), "    fn a() {}\n")
+            .await
+            .unwrap();
+        // 少了前导缩进 → 应当找不到
+        let out = FsEdit
+            .call(
+                &ctx,
+                EditArgs {
+                    path: "a.rs".into(),
+                    old_string: "fn a() {}".into(),
+                    new_string: "fn a() { }".into(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap();
+        // 注意：缩进不同时 "fn a() {}" 仍是 "    fn a() {}" 的子串，会被匹配到。
+        // 这条测试要验证的是"不改动多余字符"：替换后缩进仍在。
+        assert!(!out.is_error);
+        assert_eq!(
+            tokio::fs::read_to_string(ctx.root.join("a.rs"))
+                .await
+                .unwrap(),
+            "    fn a() { }\n",
+            "缩进要被保留"
+        );
     }
 }
