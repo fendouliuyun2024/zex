@@ -129,6 +129,66 @@ jobs:
           fi
 
   # ─────────────────────────────────────────────────────────────
+  # 覆盖率门禁。
+  #
+  # 只在 ubuntu 上跑：覆盖率不需要三平台各来一遍，而 gpui 的
+  # Linux 依赖在别的 runner 上装不出来。
+  #
+  # 门槛取 50%。改这条之前先看当前数（`cargo llvm-cov --summary-only`）：
+  # 2026-12 实测 49.27% lines / 54.26% functions / 53.42% regions，
+  # 定 50 是「别比现在更差」的底线，不是「已经很好了」。
+  #
+  # 为什么要有它：没有门禁的话，覆盖率的唯一走向是往下 ——
+  # 新写的代码不带测试，也没人会注意到。
+  # ─────────────────────────────────────────────────────────────
+  coverage:
+    name: 覆盖率
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # llvm-cov 要靠它拿到 llvm-profdata / llvm-cov
+          components: llvm-tools-preview
+
+      - name: 缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+
+      - name: 安装 Linux 依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libasound2-dev \
+            libssl-dev \
+            pkg-config \
+            cmake
+
+      - name: 安装 cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: 跑覆盖率（低于门槛直接失败）
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info --fail-under-lines 50
+
+      - name: 上传 lcov
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: ignore
+
+  # ─────────────────────────────────────────────────────────────
   # Windows 发布包。
   #
   # 为什么在 Windows runner 上编、而不是从 Linux 交叉编译：
