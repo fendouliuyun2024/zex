@@ -12,7 +12,7 @@ workspace = true
 
 [[bin]]
 name = "zex"
-path = "src/bin/zex.rs"
+path = "src/bin/zex/main.rs"
 
 [[bin]]
 name = "zex-cli"
