@@ -1062,6 +1062,10 @@ struct ChatView {
     pf_kind: Entity<InputState>,
     pf_base_url: Entity<InputState>,
     pf_key_env: Entity<InputState>,
+    /// provider 表单的 API Key 明文（保存时写入 ~/.zex/.env）。
+    pf_api_key: Entity<InputState>,
+    /// API Key 是否明文显示。默认明文，可一键切回掩码。
+    pf_key_visible: bool,
     /// 新模型名。
     pf_model: Entity<InputState>,
     /// MCP 服务表单：外层 `Some` 表示表单打开，内层是正在编辑的服务名

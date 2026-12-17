@@ -532,6 +532,35 @@ fn apply_model_params(cfg: &mut zex_agent::AgentConfig, provider: &str, model: &
     cfg.max_tokens = params.max_tokens.unwrap_or(zex_agent::DEFAULT_MAX_TOKENS);
 }
 
+/// 按磁盘最新配置解析本轮要用的 `(provider 配置, provider 名, 模型名)`。
+///
+/// - 指定了 `requested`（`provider/model`）时按指定项查；
+/// - 未指定时采用磁盘上最新的 `default_model`（设置里改默认或删默认模型后立即生效）；
+/// - 磁盘里找不到该 provider 时回退到启动快照（兼容纯环境变量配置的 provider）；
+/// - 磁盘上 `default_model` 已清空（模型被删光）时返回 `None`，沿用当前会话模型。
+fn resolve_turn_override(
+    file: &FileConfig,
+    startup_providers: &std::collections::BTreeMap<String, zex_llm::ProviderConfig>,
+    requested: Option<&str>,
+) -> Option<(zex_llm::ProviderConfig, String, String)> {
+    let (provider_name, model) = match requested {
+        Some(full) => {
+            let (p, m) = full.split_once('/')?;
+            (p.to_string(), m.to_string())
+        }
+        None => {
+            let (p, m) = file.default_model.as_deref()?.split_once('/')?;
+            (p.to_string(), m.to_string())
+        }
+    };
+    let pc = file
+        .providers
+        .get(&provider_name)
+        .and_then(|e| config::provider_from_entry(e).ok())
+        .or_else(|| startup_providers.get(&provider_name).cloned())?;
+    Some((pc, provider_name, model))
+}
+
 /// 从配置里取某个模型的参数；没有就返回全空，交给调用方回落到默认值。
 ///
 /// 单独一个纯函数是为了能测：`apply_model_params` 要读磁盘，测起来得
@@ -885,9 +914,12 @@ pub fn spawn_core(
                                 // 偏好要等重启才生效 —— "动态调整"就落空了。
                                 // 读不到（文件不存在/损坏）就沿用启动时的值，
                                 // 不能因为配置有问题就把画像清空。
-                                if let Some(file_cfg) = crate::config::read_file_config() {
-                                    task_cfg.user_profile =
-                                        file_cfg.user_profile.filter(|p| !p.trim().is_empty());
+                                let fresh_file = crate::config::read_file_config();
+                                if let Some(file_cfg) = &fresh_file {
+                                    task_cfg.user_profile = file_cfg
+                                        .user_profile
+                                        .clone()
+                                        .filter(|p| !p.trim().is_empty());
                                 }
                                 // 会话级预设同理：每轮从库里读一次，用户在会话
                                 // 设置里改完下一个任务就生效。读失败就沿用旧值，
@@ -899,23 +931,32 @@ pub fn spawn_core(
                                 if let Some(t) = thinking {
                                     task_cfg.thinking = t;
                                 }
-                                // 这一轮实际用哪个 provider/model：请求级覆盖
-                                // 会换掉它，参数也要按换完之后的那个查
+                                // 这一轮实际用哪个 provider/model：优先按磁盘最新配置解析，
+                                // 设置里增删 provider / 模型或改默认模型，下一轮即生效；
+                                // 磁盘不可用时回退到启动快照（兼容环境变量配置）。
                                 let mut eff_provider = default_provider.clone();
                                 let mut eff_model = task_cfg.model.clone();
-                                if let Some(m) = model.as_deref() {
-                                    if let Some((p, rest)) = m.split_once('/') {
-                                        if let Some(pc) = providers.get(p) {
-                                            task_cfg.provider = pc.clone();
-                                            task_cfg.model = rest.to_string();
-                                            eff_provider = p.to_string();
-                                            eff_model = rest.to_string();
-                                            // 换模型顺带换预算：从 128K 的模型
-                                            // 切到 1M 的，压缩阈值得跟着走
-                                            task_cfg.budget =
-                                                zex_agent::context::ContextBudget::for_model(rest);
-                                        }
-                                    }
+                                let resolved = fresh_file
+                                    .as_ref()
+                                    .and_then(|f| {
+                                        resolve_turn_override(f, &providers, model.as_deref())
+                                    })
+                                    .or_else(|| {
+                                        let (p, rest) = model.as_deref()?.split_once('/')?;
+                                        providers
+                                            .get(p)
+                                            .cloned()
+                                            .map(|pc| (pc, p.to_string(), rest.to_string()))
+                                    });
+                                if let Some((pc, p, m)) = resolved {
+                                    task_cfg.provider = pc;
+                                    task_cfg.model = m.clone();
+                                    // 换模型顺带换预算：从 128K 的模型
+                                    // 切到 1M 的，压缩阈值得跟着走
+                                    task_cfg.budget =
+                                        zex_agent::context::ContextBudget::for_model(&m);
+                                    eff_provider = p;
+                                    eff_model = m;
                                 }
                                 // 参数**每一轮**都从配置文件重读，不只是换模型时。
                                 // 用户在设置里改了温度或上限，下一句话就该按新值走 ——
@@ -1376,6 +1417,84 @@ async fn run_task(
                 title,
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod turn_override_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn startup() -> BTreeMap<String, zex_llm::ProviderConfig> {
+        BTreeMap::from([(
+            "old".into(),
+            zex_llm::ProviderConfig {
+                kind: zex_llm::ProviderKind::OpenAiCompat,
+                base_url: "https://old.example.com/v1".into(),
+                api_key_env: Some("OLD_KEY".into()),
+                headers: BTreeMap::new(),
+            },
+        )])
+    }
+
+    #[test]
+    fn added_provider_is_usable_without_restart() {
+        let mut f = FileConfig::default();
+        f.providers.insert(
+            "kimi-coding".into(),
+            ProviderEntry {
+                kind: "openai-compat".into(),
+                base_url: "https://api.kimi.com/coding/v1".into(),
+                api_key_env: Some("KIMI_CODING_API_KEY".into()),
+                ..Default::default()
+            },
+        );
+        f.default_model = Some("kimi-coding/k3.1-pro".into());
+
+        let (pc, p, m) = resolve_turn_override(&f, &startup(), None).expect("应解析到新默认模型");
+        assert_eq!(p, "kimi-coding");
+        assert_eq!(m, "k3.1-pro");
+        assert_eq!(pc.base_url, "https://api.kimi.com/coding/v1");
+    }
+
+    #[test]
+    fn deleted_default_falls_back_to_remaining_model() {
+        let mut f = FileConfig::default();
+        f.providers.insert(
+            "old".into(),
+            ProviderEntry {
+                kind: "openai-compat".into(),
+                base_url: "https://old.example.com/v1".into(),
+                models: vec!["m2".into()],
+                ..Default::default()
+            },
+        );
+        f.default_model = Some("old/m1".into());
+        config::remove_model(&mut f, "old", "m1");
+
+        let (_, _, m) = resolve_turn_override(&f, &startup(), None).expect("应回退到剩余模型");
+        assert_eq!(m, "m2");
+    }
+
+    #[test]
+    fn env_only_provider_falls_back_to_startup_snapshot() {
+        let f = FileConfig {
+            default_model: Some("env-prov/model-x".into()),
+            ..Default::default()
+        };
+        let mut snap = startup();
+        snap.insert(
+            "env-prov".into(),
+            zex_llm::ProviderConfig {
+                kind: zex_llm::ProviderKind::OpenAiCompat,
+                base_url: "https://env.example.com/v1".into(),
+                api_key_env: None,
+                headers: BTreeMap::new(),
+            },
+        );
+        let (pc, _, m) = resolve_turn_override(&f, &snap, None).expect("应回退到启动快照");
+        assert_eq!(pc.base_url, "https://env.example.com/v1");
+        assert_eq!(m, "model-x");
     }
 }
 

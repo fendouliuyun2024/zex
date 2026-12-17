@@ -27,7 +27,11 @@ pub struct Whiteboard {
 }
 
 /// 对白板做什么。
+///
+/// `inline`：Kimi 编程订阅端点的 schema 校验器对 `$ref`/`$defs` 会误报
+/// "infinite recursion"，内联成普通 string enum 后各兼容端点都能通过。
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[schemars(inline)]
 #[serde(rename_all = "snake_case")]
 pub enum BoardAction {
     /// 写一条留言。
@@ -207,6 +211,30 @@ mod tests {
             session: session.clone(),
             board: session.clone(),
         }
+    }
+
+    #[test]
+    fn board_action_schema_is_inlined() {
+        // Kimi 编程订阅端点会拒绝带 $ref/$defs 的工具参数（误报无限递归），
+        // inline 后展开为 allOf 内嵌 enum，不再含任何引用。
+        let schema = zex_core::tool::schema_of::<BoardArgs>();
+        assert!(schema.get("$defs").is_none(), "不应再产生 $defs: {schema}");
+        assert_eq!(schema.to_string().matches("$ref").count(), 0, "不应含 $ref");
+        let variants: Vec<_> = schema["properties"]["action"]["oneOf"]
+            .as_array()
+            .expect("action 应内联为 oneOf")
+            .iter()
+            .map(|v| v["const"].clone())
+            .collect();
+        assert_eq!(
+            variants,
+            vec![
+                serde_json::json!("post"),
+                serde_json::json!("read"),
+                serde_json::json!("close")
+            ],
+            "{schema:#}"
+        );
     }
 
     async fn post(tool: &Whiteboard, ctx: &dyn ToolCtx, author: &str, text: &str) -> i64 {

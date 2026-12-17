@@ -32,8 +32,9 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::*;
 
 use crate::config::{
-    self, FileConfig, PresetGroup, ProviderPreset, ResolvedConfig, SetupReason, ThemePrefs, load,
-    merge_preset, presets, save_api_key, save_file_config,
+    self, FileConfig, PresetGroup, ProviderEntry, ProviderPreset, ResolvedConfig, SetupReason,
+    ThemePrefs, custom_provider_identity, load, merge_preset, presets, save_api_key,
+    save_file_config,
 };
 use crate::theme::palette;
 
@@ -243,9 +244,18 @@ impl SetupView {
     /// 保存并交给主界面。
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let preset = self.current();
+        let base_url = self.base_input.read(cx).value().trim().to_string();
+        let model = self.model_input.read(cx).value().trim().to_string();
+        let existing = config::read_file_config().unwrap_or_default();
 
-        // ① 密钥：先写文件，失败就不往下走
-        if let Some(var) = preset.api_key_env {
+        // ① 密钥：先写文件，失败就不往下走。
+        // 自定义服务商按接口主机派生独立变量名，避免多个自定义服务商互相覆盖。
+        let key_env = if preset.custom {
+            custom_provider_identity(&existing, &base_url).1
+        } else {
+            preset.api_key_env.unwrap_or_default().to_string()
+        };
+        if !key_env.is_empty() {
             let key = self.key_input.read(cx).value().trim().to_string();
             if !preset.custom && key.is_empty() {
                 self.error = Some(format!("请填写 {} 的 API Key", preset.label));
@@ -253,7 +263,7 @@ impl SetupView {
                 return;
             }
             if !key.is_empty() {
-                if let Err(e) = save_api_key(var, &key) {
+                if let Err(e) = save_api_key(&key_env, &key) {
                     self.error = Some(format!("保存密钥失败：{e}"));
                     cx.notify();
                     return;
@@ -264,8 +274,8 @@ impl SetupView {
         // ② 汇总成配置
         let answers = Answers {
             preset,
-            base_url: self.base_input.read(cx).value().trim().to_string(),
-            model: self.model_input.read(cx).value().trim().to_string(),
+            base_url,
+            model,
             theme: self.theme,
             im: if self.im_enabled {
                 Some((
@@ -276,7 +286,7 @@ impl SetupView {
                 None
             },
         };
-        let file = match assemble(config::read_file_config(), &answers) {
+        let file = match assemble(Some(existing), &answers) {
             Ok(f) => f,
             Err(e) => {
                 self.error = Some(e);
@@ -341,7 +351,12 @@ pub(crate) fn assemble(
 ) -> Result<FileConfig, String> {
     let existing = existing.unwrap_or_default();
     let preserved_theme_name = existing.theme.name.clone();
-    let mut file = merge_preset(existing, a.preset);
+    // 自定义服务商的键名依赖用户填写的地址，不走静态预置的 `custom` 占位
+    let mut file = if a.preset.custom {
+        existing
+    } else {
+        merge_preset(existing, a.preset)
+    };
 
     if a.preset.custom {
         if a.base_url.is_empty() {
@@ -350,11 +365,19 @@ pub(crate) fn assemble(
         if a.model.is_empty() {
             return Err("请填写模型名".into());
         }
-        if let Some(entry) = file.providers.get_mut(a.preset.name) {
-            entry.base_url = a.base_url.clone();
-            entry.models = vec![a.model.clone()];
-        }
-        file.default_model = Some(format!("{}/{}", a.preset.name, a.model));
+        let (provider_name, key_env) = custom_provider_identity(&file, &a.base_url);
+        file.providers.insert(
+            provider_name.clone(),
+            ProviderEntry {
+                kind: a.preset.kind.to_string(),
+                base_url: a.base_url.clone(),
+                api_key_env: Some(key_env),
+                headers: Default::default(),
+                models: vec![a.model.clone()],
+                params: Default::default(),
+            },
+        );
+        file.default_model = Some(format!("{provider_name}/{}", a.model));
     } else if a.preset.group == PresetGroup::Local && !a.base_url.is_empty() {
         // 本地服务的端口因机器而异，允许覆盖
         if let Some(entry) = file.providers.get_mut(a.preset.name) {
@@ -689,19 +712,21 @@ impl SetupView {
         }
 
         if let Some(var) = preset.api_key_env {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(p.text_muted))
-                            .child(format!("API Key（写入 ~/.zex/.env 的 {var}）")),
-                    )
-                    .child(Input::new(&self.key_input)),
-            );
+            col =
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(rgb(p.text_muted)).child(
+                            if preset.custom {
+                                "API Key（按接口地址生成独立变量名，写入 ~/.zex/.env）".to_string()
+                            } else {
+                                format!("API Key（写入 ~/.zex/.env 的 {var}）")
+                            },
+                        ))
+                        .child(Input::new(&self.key_input)),
+                );
         }
 
         if preset.group == PresetGroup::Local {
@@ -975,10 +1000,58 @@ mod tests {
         a.base_url = "https://api.example.com/v1".into();
         a.model = "my-model".into();
         let file = assemble(None, &a).unwrap();
-        let entry = &file.providers["custom"];
+        let entry = &file.providers["custom-api-example-com"];
         assert_eq!(entry.base_url, "https://api.example.com/v1");
+        assert_eq!(
+            entry.api_key_env.as_deref(),
+            Some("CUSTOM_API_EXAMPLE_COM_API_KEY")
+        );
         assert_eq!(entry.models, vec!["my-model".to_string()]);
-        assert_eq!(file.default_model.as_deref(), Some("custom/my-model"));
+        assert_eq!(
+            file.default_model.as_deref(),
+            Some("custom-api-example-com/my-model")
+        );
+    }
+
+    #[test]
+    fn assemble_custom_providers_do_not_overwrite_each_other() {
+        let p = preset("custom");
+        let mut first = answers(p);
+        first.base_url = "https://api.kimi.com/coding/v1".into();
+        first.model = "k3.1-pro".into();
+        let file1 = assemble(None, &first).unwrap();
+
+        let mut second = answers(p);
+        second.base_url = "https://gateway.corp.example/v1".into();
+        second.model = "corp-model".into();
+        let file2 = assemble(Some(file1), &second).unwrap();
+
+        assert_eq!(file2.providers.len(), 2, "第二个自定义服务商覆盖了第一个");
+        assert_eq!(
+            file2.providers["custom-api-kimi-com"].models,
+            vec!["k3.1-pro".to_string()]
+        );
+        assert_eq!(
+            file2.providers["custom-gateway-corp-example"]
+                .api_key_env
+                .as_deref(),
+            Some("CUSTOM_GATEWAY_CORP_EXAMPLE_API_KEY")
+        );
+        assert_eq!(
+            file2.default_model.as_deref(),
+            Some("custom-gateway-corp-example/corp-model")
+        );
+
+        // 同一地址再次保存（例如更换密钥）应复用原键，不生成重复节点
+        let mut update = answers(p);
+        update.base_url = "https://api.kimi.com/coding/v1".into();
+        update.model = "k3.1-pro-highspeed".into();
+        let file3 = assemble(Some(file2), &update).unwrap();
+        assert_eq!(file3.providers.len(), 2, "同一地址不应新增节点");
+        assert_eq!(
+            file3.providers["custom-api-kimi-com"].models,
+            vec!["k3.1-pro-highspeed".to_string()]
+        );
     }
 
     #[test]

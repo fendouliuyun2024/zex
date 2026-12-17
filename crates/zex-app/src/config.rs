@@ -425,6 +425,7 @@ pub fn load() -> Result<ResolvedConfig> {
             api_key_env,
             headers: BTreeMap::new(),
         };
+        validate_api_key_env(&kind_str, provider.api_key_env.as_deref())?;
         let mut all = BTreeMap::new();
         all.insert(kind_str.clone(), provider.clone());
         let mut models = BTreeMap::new();
@@ -489,6 +490,7 @@ pub fn load() -> Result<ResolvedConfig> {
     })?;
 
     let kind = parse_kind(&entry.kind)?;
+    validate_api_key_env(&provider_name, entry.api_key_env.as_deref())?;
     // 收集全部 provider 供界面列出
     let mut all_providers = BTreeMap::new();
     for (name, e) in &file.providers {
@@ -591,7 +593,9 @@ const ALIASES: &[(&str, &str)] = &[
 ///
 /// 顺序：配置显式声明 > 内置清单 > 当前模型兜底。
 /// 当前模型永远排在第一位 —— 它是"正在用的"，不该藏在列表深处。
-fn model_list(entry: &ProviderEntry, name: &str, current: Option<&str>) -> Vec<String> {
+///
+/// 设为 `pub` 供设置页在增删模型后立即重建工作台列表，与启动时保持同一套规则。
+pub fn model_list(entry: &ProviderEntry, name: &str, current: Option<&str>) -> Vec<String> {
     let mut list: Vec<String> = if !entry.models.is_empty() {
         entry.models.clone()
     } else {
@@ -740,6 +744,18 @@ pub fn save_file_config(cfg: &FileConfig) -> Result<()> {
     Ok(())
 }
 
+/// 把配置里的单个 provider 条目转成运行时配置。
+///
+/// 每轮对话前从磁盘重读设置时复用，避免新增 provider 必须重启才可用。
+pub fn provider_from_entry(entry: &ProviderEntry) -> Result<ProviderConfig> {
+    Ok(ProviderConfig {
+        kind: parse_kind(&entry.kind)?,
+        base_url: entry.base_url.clone(),
+        api_key_env: entry.api_key_env.clone(),
+        headers: entry.headers.clone(),
+    })
+}
+
 fn parse_kind(s: &str) -> Result<ProviderKind> {
     match s.trim().to_ascii_lowercase().as_str() {
         "anthropic" => Ok(ProviderKind::Anthropic),
@@ -881,13 +897,24 @@ pub fn presets() -> &'static [ProviderPreset] {
         },
         ProviderPreset {
             name: "moonshot",
-            label: "月之暗面 Kimi",
+            label: "月之暗面 Kimi（开放平台）",
             group: PresetGroup::Domestic,
             kind: "openai-compat",
             base_url: "https://api.moonshot.cn",
             api_key_env: Some("MOONSHOT_API_KEY"),
             models: &["kimi-k2", "kimi-k2-turbo"],
-            note: "长文本处理见长。",
+            note: "platform.moonshot.cn 按量付费密钥，不适用于 sk-kimi- 编程订阅。",
+            custom: false,
+        },
+        ProviderPreset {
+            name: "kimi-coding",
+            label: "Kimi 编程订阅",
+            group: PresetGroup::Domestic,
+            kind: "openai-compat",
+            base_url: "https://api.kimi.com/coding/v1",
+            api_key_env: Some("KIMI_CODING_API_KEY"),
+            models: &["k3.1-pro", "k3.1-pro-highspeed", "kimi-for-coding"],
+            note: "适用于 sk-kimi- 开头的编程订阅密钥，与开放平台密钥不通用。",
             custom: false,
         },
         ProviderPreset {
@@ -1026,6 +1053,81 @@ pub fn presets() -> &'static [ProviderPreset] {
             custom: true,
         },
     ]
+}
+
+/// 为「自定义服务商」派生唯一的 provider 名与密钥变量名。
+///
+/// 过去所有自定义服务商都共用 `custom` / `CUSTOM_API_KEY`：配第二个
+/// 服务商会直接覆盖第一个的密钥和配置。这里按接口主机名派生键名：
+/// 不同主机各用各的键；同一主机重复配置则复用原键，方便用户更换密钥。
+pub fn custom_provider_identity(existing: &FileConfig, base_url: &str) -> (String, String) {
+    let slug = host_slug(base_url);
+    let base_name = format!("custom-{slug}");
+    let base_env = format!(
+        "CUSTOM_{}_API_KEY",
+        slug.replace('-', "_").to_ascii_uppercase()
+    );
+
+    // 兼容旧配置：如果旧的 `custom` 指向同一地址，直接沿用，不另起炉灶
+    if existing
+        .providers
+        .get("custom")
+        .is_some_and(|e| e.base_url == base_url)
+    {
+        return ("custom".to_string(), "CUSTOM_API_KEY".to_string());
+    }
+
+    for n in 1..100 {
+        let name = if n == 1 {
+            base_name.clone()
+        } else {
+            format!("{base_name}-{n}")
+        };
+        let env = if n == 1 {
+            base_env.clone()
+        } else {
+            format!("{base_env}_{n}")
+        };
+        match existing.providers.get(&name) {
+            None => return (name, env),
+            Some(e) if e.base_url == base_url => return (name, env),
+            Some(_) => continue,
+        }
+    }
+    (base_name, base_env)
+}
+
+/// 从接口地址提取可用于键名的主机标识（不含端口，非字母数字折叠为 `-`）。
+fn host_slug(base_url: &str) -> String {
+    let no_scheme = base_url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| base_url.trim());
+    let authority = no_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = host_port
+        .strip_prefix('[')
+        .and_then(|h| h.split_once(']').map(|(ip, _)| ip))
+        .unwrap_or_else(|| host_port.split(':').next().unwrap_or(""));
+
+    let mut slug = String::new();
+    for ch in host.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "endpoint".to_string()
+    } else {
+        slug.to_string()
+    }
 }
 
 /// 按一份预置档案生成配置。
@@ -1185,7 +1287,18 @@ fn classify_config_at(path: &std::path::Path) -> Startup {
                                 have: file.providers.keys().cloned().collect(),
                             })
                         }
-                        _ => Startup::NeedsSetup(SetupReason::Other(
+                        Some(name) => {
+                            let key_err = file.providers.get(&name).and_then(|e| {
+                                validate_api_key_env(&name, e.api_key_env.as_deref()).err()
+                            });
+                            match key_err {
+                                Some(e) => Startup::NeedsSetup(SetupReason::Other(e.to_string())),
+                                None => Startup::NeedsSetup(SetupReason::Other(
+                                    "配置已读取，但合并后的结果不可用".to_string(),
+                                )),
+                            }
+                        }
+                        None => Startup::NeedsSetup(SetupReason::Other(
                             "配置已读取，但合并后的结果不可用".to_string(),
                         )),
                     }
@@ -1226,6 +1339,27 @@ pub fn backup_broken_config(path: &std::path::Path) -> Result<PathBuf> {
         return Ok(dst);
     }
     Err(Error::Config("备份损坏的配置失败：重名次数过多".into()))
+}
+
+/// 校验激活的服务商确实能读到密钥。
+///
+/// 过去变量名写错或 `.env` 漏写时会静默通过，直到请求发出后因缺少
+/// `Authorization` 头被服务端返回 401，用户很难定位。启动时直接说清缺哪个变量。
+fn validate_api_key_env(provider: &str, api_key_env: Option<&str>) -> Result<()> {
+    let Some(var) = api_key_env else {
+        return Ok(());
+    };
+    let missing = std::env::var(var)
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true);
+    if missing {
+        return Err(Error::Config(format!(
+            "服务商 `{provider}` 的密钥环境变量 `{var}` 未设置或为空。\n\
+             请在 {} 中写入 {var}=<你的密钥>，或检查系统环境变量后重启。",
+            config_dir().join(".env").display()
+        )));
+    }
+    Ok(())
 }
 
 /// 把密钥写进 `~/.zex/.env`。
@@ -1535,6 +1669,88 @@ mod tests {
                 assert_eq!(have, vec!["anthropic".to_string()]);
             }
             other => panic!("应判为 provider 不存在，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kimi_coding_preset_uses_coding_endpoint() {
+        let p = presets()
+            .iter()
+            .find(|p| p.name == "kimi-coding")
+            .expect("缺少 Kimi 编程订阅预置");
+        assert_eq!(p.base_url, "https://api.kimi.com/coding/v1");
+        assert_eq!(p.api_key_env, Some("KIMI_CODING_API_KEY"));
+        assert_eq!(p.models.first(), Some(&"k3.1-pro"));
+        assert_ne!(
+            p.api_key_env,
+            presets()
+                .iter()
+                .find(|m| m.name == "moonshot")
+                .unwrap()
+                .api_key_env
+        );
+    }
+
+    #[test]
+    fn custom_provider_identity_avoids_collisions() {
+        let mut cfg = FileConfig::default();
+        let (n1, e1) = custom_provider_identity(&cfg, "https://api.kimi.com/coding/v1");
+        assert_eq!(n1, "custom-api-kimi-com");
+        assert_eq!(e1, "CUSTOM_API_KIMI_COM_API_KEY");
+        cfg.providers.insert(
+            n1.clone(),
+            ProviderEntry {
+                kind: "openai-compat".into(),
+                base_url: "https://api.kimi.com/coding/v1".into(),
+                ..ProviderEntry::default()
+            },
+        );
+
+        // 同地址复用原键，同主机不同路径则追加序号避免串密钥
+        assert_eq!(
+            custom_provider_identity(&cfg, "https://api.kimi.com/coding/v1"),
+            (n1, e1)
+        );
+        let (n2, e2) = custom_provider_identity(&cfg, "https://api.kimi.com/other");
+        assert_eq!(n2, "custom-api-kimi-com-2");
+        assert_eq!(e2, "CUSTOM_API_KIMI_COM_API_KEY_2");
+
+        // 兼容旧版固定键 custom
+        cfg.providers.insert(
+            "custom".into(),
+            ProviderEntry {
+                kind: "openai-compat".into(),
+                base_url: "https://legacy.example.com/v1".into(),
+                ..ProviderEntry::default()
+            },
+        );
+        assert_eq!(
+            custom_provider_identity(&cfg, "https://legacy.example.com/v1"),
+            ("custom".into(), "CUSTOM_API_KEY".into())
+        );
+    }
+
+    #[test]
+    fn classify_reports_missing_active_key_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":{"kimi-code-plan-cn":{"kind":"openai-compat",
+                "base_url":"https://api.kimi.com/coding/v1",
+                "api_key_env":"ZEX_TEST_DEFINITELY_UNSET_KEY"}},
+                "default_model":"kimi-code-plan-cn/k3.1-pro"}"#,
+        )
+        .unwrap();
+        match classify_config_at(&path) {
+            Startup::NeedsSetup(SetupReason::Other(msg)) => {
+                assert!(msg.contains("kimi-code-plan-cn"), "没说清哪个服务商: {msg}");
+                assert!(
+                    msg.contains("ZEX_TEST_DEFINITELY_UNSET_KEY"),
+                    "没说清缺哪个环境变量: {msg}"
+                );
+            }
+            other => panic!("应报告缺失密钥变量，实际 {other:?}"),
         }
     }
 

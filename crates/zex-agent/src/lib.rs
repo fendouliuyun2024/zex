@@ -603,7 +603,9 @@ impl Agent {
             // 推理模型（deepseek-flash 之类）会先花 token 思考再输出，
             // 48 会被 thinking 吃光、正文为空。留够余量。
             max_tokens: 512,
-            temperature: Some(0.2),
+            // 不传温度，用服务端默认值：k3.1-pro 等思考模型只接受 temperature=1，
+            // 写死 0.2 会被直接拒绝（400 invalid temperature）。
+            temperature: None,
             // 起标题不值得思考：给个标题而已，多想只会更慢更贵
             thinking: zex_llm::ThinkingEffort::Off,
         };
@@ -1371,7 +1373,7 @@ impl Agent {
         {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(target: "autotitle", error = %e, "起名请求失败");
+                tracing::warn!(target: "agent", error = %e, "模型流式请求失败");
                 return Err(e);
             }
         };

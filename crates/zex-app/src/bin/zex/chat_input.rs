@@ -43,6 +43,9 @@ impl ChatView {
             cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/v1"));
         let pf_key_env =
             cx.new(|cx| InputState::new(window, cx).placeholder("环境变量名，如 DEEPSEEK_API_KEY"));
+        let pf_api_key = cx
+            .new(|cx| InputState::new(window, cx).placeholder("粘贴 API Key（写入 ~/.zex/.env）"));
+        let pf_key_visible = true;
         let pf_model = cx.new(|cx| InputState::new(window, cx).placeholder("模型名，如 gpt-4o"));
         // MCP 表单：常驻，打开时填值
         let mf_name = cx.new(|cx| InputState::new(window, cx).placeholder("服务名，如 filesystem"));
@@ -434,6 +437,8 @@ impl ChatView {
             pf_kind,
             pf_base_url,
             pf_key_env,
+            pf_api_key,
+            pf_key_visible,
             pf_model,
             mcp_form: None,
             mf_name,

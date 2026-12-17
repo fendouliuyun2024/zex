@@ -82,6 +82,9 @@ async fn async_main() -> ExitCode {
     }
     let prompt = args.join(" ");
 
+    // 与 GUI 一致：先读 ~/.zex/.env，再加载配置，否则 CLI 读不到向导写入的密钥
+    zex_app::config::load_env_file();
+
     let cfg = match load() {
         Ok(c) => c,
         Err(e) => {

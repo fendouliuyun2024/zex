@@ -804,8 +804,8 @@ impl ChatView {
                 )
                 .child(match &entry.api_key_env {
                     Some(env) => {
-                        // 只显示环境变量名在不在，绝不读值
-                        let set = std::env::var(env).is_ok();
+                        // 只判断变量是否存在且非空，绝不展示值
+                        let set = has_usable_key(env);
                         div()
                             .text_xs()
                             .text_color(rgb(if set { palette().ok } else { palette().danger }))
@@ -1288,6 +1288,8 @@ impl ChatView {
             .update(cx, |st, cx| st.set_value(base, window, cx));
         self.pf_key_env
             .update(cx, |st, cx| st.set_value(env, window, cx));
+        self.pf_api_key
+            .update(cx, |st, cx| st.set_value(String::new(), window, cx));
 
         self.md_picked = Some(id.to_string());
         self.status = format!("已从目录填入 `{id}`（{model_count} 个模型）");
@@ -1341,9 +1343,45 @@ impl ChatView {
             ))
             .child(field("base_url", self.pf_base_url.clone()))
             .child(field(
-                "api_key_env（可留空，本地模型）",
+                "api_key_env（可选，留空且填了 Key 时按名称生成）",
                 self.pf_key_env.clone(),
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette().text_muted))
+                            .child("API Key"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.pf_api_key)))
+                            .child(
+                                Button::new("pf-key-toggle")
+                                    .ghost()
+                                    .compact()
+                                    .label(if self.pf_key_visible {
+                                        "隐藏"
+                                    } else {
+                                        "显示"
+                                    })
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.pf_key_visible = !this.pf_key_visible;
+                                        let masked = !this.pf_key_visible;
+                                        this.pf_api_key
+                                            .update(cx, |st, cx| st.set_masked(masked, window, cx));
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -1465,7 +1503,31 @@ impl ChatView {
         self.pf_base_url
             .update(cx, |st, cx| st.set_value(base, window, cx));
         self.pf_key_env
-            .update(cx, |st, cx| st.set_value(key, window, cx));
+            .update(cx, |st, cx| st.set_value(key.clone(), window, cx));
+        // 编辑已有服务商时把当前密钥回填进掩码框：用户能看到"已经配置了密钥"，
+        // 也能在原值上改。留空保存 = 不改动（不做删除，误清空不会把密钥弄丢）。
+        let existing_key = if key.is_empty() {
+            String::new()
+        } else {
+            std::env::var(&key)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_default()
+        };
+        // 每次打开表单都回到默认的明文显示
+        self.pf_key_visible = true;
+        self.pf_api_key.update(cx, |st, cx| {
+            st.set_masked(false, window, cx);
+            let hint = if !key.is_empty() && existing_key.is_empty() {
+                "该服务商还没有密钥，粘贴 API Key 即可"
+            } else if !key.is_empty() {
+                "已加载当前密钥（明文显示），改动后保存即生效"
+            } else {
+                "粘贴 API Key（本地免密钥服务可留空）"
+            };
+            st.set_placeholder(hint, window, cx);
+            st.set_value(existing_key, window, cx);
+        });
 
         self.provider_form = Some(name);
         cx.notify();
@@ -1482,7 +1544,8 @@ impl ChatView {
         let name = self.pf_name.read(cx).value().trim().to_string();
         let kind = self.pf_kind.read(cx).value().trim().to_string();
         let base = self.pf_base_url.read(cx).value().trim().to_string();
-        let key = self.pf_key_env.read(cx).value().trim().to_string();
+        let mut key = self.pf_key_env.read(cx).value().trim().to_string();
+        let api_key = self.pf_api_key.read(cx).value().trim().to_string();
 
         if kind != "openai-compat" && kind != "anthropic" {
             self.status = "kind 只能是 openai-compat 或 anthropic".into();
@@ -1493,6 +1556,21 @@ impl ChatView {
             self.status = "base_url 不能为空".into();
             cx.notify();
             return;
+        }
+        // 填了 API Key 但没填变量名时，按服务商名称自动生成，减少手动配置门槛
+        if key.is_empty() && !api_key.is_empty() {
+            key = derive_key_env(&name);
+        }
+        // 密钥写进 ~/.zex/.env 并立即注入当前进程，下一轮对话即生效；
+        // 留空表示不改动已有密钥（本地免密钥服务也走这里）。
+        if !api_key.is_empty() {
+            if let Err(e) = zex_app::config::save_api_key(&key, &api_key) {
+                self.status = format!("保存密钥失败：{e}");
+                cx.notify();
+                return;
+            }
+            // 留个日志方便排查"保存了但不生效"类问题：能确认密钥确实写进去了
+            tracing::info!(target: "settings", env = %key, "API Key 已写入 ~/.zex/.env");
         }
 
         // 从目录选中的话，把它的对话模型一并带进来。
@@ -1926,13 +2004,50 @@ impl ChatView {
         self.persist_config(format!("已移除 `{provider}/{model}`"), cx);
     }
 
-    /// 把配置写回磁盘并更新状态栏。
+    /// 把配置写回磁盘、同步刷新工作台模型列表并更新状态栏。
     pub(crate) fn persist_config(&mut self, ok_msg: String, cx: &mut Context<Self>) {
         self.status = match zex_app::save_file_config(&self.config) {
-            Ok(()) => format!("{ok_msg}（重启后生效）"),
+            Ok(()) => {
+                self.refresh_model_state();
+                format!("{ok_msg}（已生效）")
+            }
             Err(e) => format!("保存失败：{e}"),
         };
         cx.notify();
+    }
+
+    /// 配置写盘成功后，把最新的模型清单和默认模型同步回工作台。
+    ///
+    /// 过去 `models_by_provider` 只在启动时赋值一次，设置里删了模型下拉里还在；
+    /// 这里按启动时同一套 `model_list` 规则重建，并清掉指向已删模型的临时选择。
+    fn refresh_model_state(&mut self) {
+        self.models_by_provider = self
+            .config
+            .providers
+            .iter()
+            .map(|(name, entry)| (name.clone(), zex_app::config::model_list(entry, name, None)))
+            .collect();
+
+        if let Some((p, m)) = self
+            .config
+            .default_model
+            .as_deref()
+            .and_then(|d| d.split_once('/'))
+        {
+            self.active_provider = p.to_string();
+            self.model = m.to_string();
+        }
+
+        let selection_valid = self.selected_model.as_deref().is_some_and(|sel| {
+            sel.split_once('/').is_some_and(|(p, m)| {
+                self.models_by_provider
+                    .get(p)
+                    .is_some_and(|list| list.iter().any(|item| item == m))
+            })
+        });
+        if !selection_valid {
+            self.selected_model = None;
+        }
     }
 
     /// 把某个 `provider/model` 设成默认并写回配置文件。
@@ -1940,9 +2055,9 @@ impl ChatView {
         self.config.default_model = Some(full.to_string());
         self.status = match zex_app::save_file_config(&self.config) {
             Ok(()) => {
-                self.model = full.to_string();
                 self.selected_model = None;
-                format!("默认模型已改为 {full}，重启后生效")
+                self.refresh_model_state();
+                format!("默认模型已改为 {full}（已生效）")
             }
             Err(e) => format!("保存失败：{e}"),
         };
@@ -2403,5 +2518,53 @@ impl ChatView {
         }
         let _ = window;
         cx.notify();
+    }
+}
+
+/// 根据服务商名称派生默认的密钥环境变量名（如 `glm` → `GLM_API_KEY`）。
+fn derive_key_env(provider_name: &str) -> String {
+    let mut slug = String::new();
+    for ch in provider_name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_uppercase());
+        } else if !slug.is_empty() && !slug.ends_with('_') {
+            slug.push('_');
+        }
+    }
+    let slug = slug.trim_matches('_');
+    if slug.is_empty() {
+        "CUSTOM_API_KEY".to_string()
+    } else {
+        format!("{slug}_API_KEY")
+    }
+}
+
+/// 环境变量已设置且非空白才算密钥就绪，与启动校验保持一致。
+fn has_usable_key(env: &str) -> bool {
+    std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{derive_key_env, has_usable_key};
+
+    #[test]
+    fn derives_env_name_from_provider_name() {
+        assert_eq!(derive_key_env("glm"), "GLM_API_KEY");
+        assert_eq!(derive_key_env("kimi-coding"), "KIMI_CODING_API_KEY");
+        assert_eq!(derive_key_env("  my proxy 2 "), "MY_PROXY_2_API_KEY");
+        assert_eq!(derive_key_env(""), "CUSTOM_API_KEY");
+        assert_eq!(derive_key_env("---"), "CUSTOM_API_KEY");
+    }
+
+    #[test]
+    fn empty_env_value_is_not_ready() {
+        // SAFETY: 单线程测试内设置独立变量名，不与其它测试冲突
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("ZEX_TEST_EMPTY_SETTINGS_KEY", "   ");
+        }
+        assert!(!has_usable_key("ZEX_TEST_EMPTY_SETTINGS_KEY"));
+        assert!(!has_usable_key("ZEX_TEST_UNSET_SETTINGS_KEY"));
     }
 }
